@@ -1669,6 +1669,29 @@ pub(crate) mod tests {
         assert!(worst < 1e-3);
     }
 
+    /// Not a test: NIF=<file>. Counts the connected pieces of each shape by index and by position.
+    #[test]
+    #[ignore]
+    fn diag_pieces() {
+        let nif = parse(&std::fs::read(std::env::var("NIF").unwrap()).unwrap()).unwrap();
+        for m in &nif.meshes {
+            let n = m.positions.len();
+            let comps = |key: &dyn Fn(usize) -> usize| {
+                let mut parent: Vec<usize> = (0..n).collect();
+                fn find(p: &mut Vec<usize>, x: usize) -> usize { let mut r = x; while p[r] != r { r = p[r]; } let mut c = x; while p[c] != r { let nx = p[c]; p[c] = r; c = nx; } r }
+                for t in &m.triangles { for k in 0..3 { let (a, b) = (key(t[k] as usize), key(t[(k + 1) % 3] as usize)); let (ra, rb) = (find(&mut parent, a), find(&mut parent, b)); if ra != rb { parent[ra] = rb; } } }
+                let mut sizes = std::collections::HashMap::new();
+                for v in 0..n { let r = find(&mut parent, key(v)); *sizes.entry(r).or_insert(0usize) += 1; }
+                let mut s: Vec<usize> = sizes.values().copied().collect(); s.sort_by(|a, b| b.cmp(a)); s
+            };
+            let by_index = comps(&|v| v);
+            let mut first = std::collections::HashMap::new();
+            let welded_key: Vec<usize> = (0..n).map(|v| { let p = m.positions[v]; *first.entry(((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64)).or_insert(v) }).collect();
+            let by_pos = comps(&|v| welded_key[v]);
+            println!("{}: {} vertices; pieces by index {} (largest {:?}); pieces after merging vertices at the same spot {} (largest {:?})", m.name, n, by_index.len(), &by_index[..by_index.len().min(6)], by_pos.len(), &by_pos[..by_pos.len().min(6)]);
+        }
+    }
+
     #[test]
     fn a_three_by_three_inverse_undoes_the_map() {
         let m: Mat3 = [[2.0, 0.5, 0.0], [-0.3, 1.5, 0.2], [0.1, 0.0, 0.8]];

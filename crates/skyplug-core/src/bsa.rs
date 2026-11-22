@@ -220,6 +220,116 @@ impl Archive {
     }
 }
 
+/// The hash the game looks a folder or a file up by (`is_file` for a file name, whose extension is hashed separately). The
+/// folder and file records are sorted by it, so it has to be exactly the game's.
+fn name_hash(name: &str, is_file: bool) -> u64 {
+    let name = normalize_path(name);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if is_file && i > 0 => (&name[..i], &name[i..]),
+        _ => (&name[..], ""),
+    };
+    let b: Vec<u8> = stem.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect();
+    let n = b.len();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0) as u32;
+    let mut low = at(n.wrapping_sub(1)) | if n > 2 { at(n - 2) << 8 } else { 0 } | (n as u32) << 16 | at(0) << 24;
+    low |= match ext {
+        ".kf" => 0x80,
+        ".nif" => 0x8000,
+        ".dds" => 0x8080,
+        ".wav" => 0x8000_0000,
+        _ => 0,
+    };
+    let rolling = |bytes: &[u8]| bytes.iter().fold(0u32, |h, &c| h.wrapping_mul(0x1003f).wrapping_add(c as u32));
+    let middle = if n > 3 { rolling(&b[1..n - 2]) } else { 0 };
+    let high = middle.wrapping_add(rolling(ext.as_bytes()));
+    (high as u64) << 32 | low as u64
+}
+
+/// Write a Skyrim SE archive (version 105, nothing compressed) at `path` holding `files`, each a game path (any case, `/` or `\\`) and
+/// its contents. The name is what makes the game load it: an archive named like a plugin (`X.bsa` beside `X.esp`) is loaded with it.
+/// Folder and file records are sorted by their hashes as the game expects, and the names are kept as given.
+pub fn write_archive(path: impl AsRef<Path>, files: &[(String, Vec<u8>)]) -> Result<()> {
+    let path = path.as_ref();
+    ensure!(!files.is_empty(), "an archive with no files isn't written");
+    // Folder (lower case, as the archive stores it) -> its files by name; the same game path twice is an error.
+    let mut folders: Vec<(String, Vec<(String, &[u8])>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (full, data) in files {
+        let full = full.replace('/', "\\");
+        let (folder, name) = full.rsplit_once('\\').with_context(|| format!("{full} has no folder"))?;
+        ensure!(seen.insert(normalize_path(&full)), "{full} is in the archive twice");
+        ensure!(folder.len() < 255 && name.len() < 255 && full.is_ascii(), "{full}: names must be plain ASCII and short");
+        let key = normalize_path(folder);
+        let file = (name.to_string(), data.as_slice());
+        match folders.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(file),
+            None => folders.push((key, vec![file])),
+        }
+    }
+    // Sorted by hash: folders, and the files in each.
+    let mut folders: Vec<(String, u64, Vec<(String, u64, &[u8])>)> = folders
+        .into_iter()
+        .map(|(key, files)| {
+            let mut files: Vec<_> = files.into_iter().map(|(n, d)| { let h = name_hash(&n, true); (n, h, d) }).collect();
+            files.sort_by_key(|f| f.1);
+            let hash = name_hash(&key, false);
+            (key, hash, files)
+        })
+        .collect();
+    folders.sort_by_key(|f| f.1);
+
+    let file_count: usize = folders.iter().map(|f| f.2.len()).sum();
+    let folder_names_len: usize = folders.iter().map(|f| f.0.len() + 1).sum();
+    let file_names_len: usize = folders.iter().flat_map(|f| &f.2).map(|f| f.0.len() + 1).sum();
+    // The file records' blocks (a length-prefixed folder name, then a record per file) follow the folder records.
+    let blocks_at = HEADER_LEN as usize + FOLDER_RECORD_LEN as usize * folders.len();
+    let names_at = blocks_at + folders.iter().map(|f| 1 + f.0.len() + 1 + FILE_RECORD_LEN as usize * f.2.len()).sum::<usize>();
+    let data_at = names_at + file_names_len;
+
+    let mut out = Vec::with_capacity(data_at + files.iter().map(|f| f.1.len()).sum::<usize>());
+    out.extend_from_slice(MAGIC);
+    for v in [VERSION_SSE, HEADER_LEN as u32, FLAG_FOLDER_NAMES | FLAG_FILE_NAMES, folders.len() as u32, file_count as u32, folder_names_len as u32, file_names_len as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // File flags: this archive holds meshes only. Then padding.
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut block_at = blocks_at;
+    for (key, hash, files) in &folders {
+        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // As the game writes it: where the folder's block is, plus the length of all the file names.
+        out.extend_from_slice(&((block_at + file_names_len) as u64).to_le_bytes());
+        block_at += 1 + key.len() + 1 + FILE_RECORD_LEN as usize * files.len();
+    }
+    let mut data_pos = data_at;
+    for (key, _, files) in &folders {
+        out.push(key.len() as u8 + 1);
+        out.extend_from_slice(key.as_bytes());
+        out.push(0);
+        for (_, hash, data) in files {
+            out.extend_from_slice(&hash.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(data_pos).context("the archive would be over 4 GB")?.to_le_bytes());
+            data_pos += data.len();
+        }
+    }
+    for (_, _, files) in &folders {
+        for (name, _, _) in files {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+    }
+    for (_, _, files) in &folders {
+        for (_, _, data) in files {
+            out.extend_from_slice(data);
+        }
+    }
+    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Names in archives are Windows-1252. ASCII is the same in both, and a
 /// lossy conversion is fine for the few accented names that exist.
 fn cp1252(b: &[u8]) -> String {
@@ -377,5 +487,51 @@ pub(crate) mod tests {
         bytes.truncate(bytes.len() - 10);
         let a = open_built(&bytes, "bsa_trunc");
         assert!(a.read(0).is_err());
+    }
+
+    #[test]
+    fn hashes_are_the_games() {
+        // Read from vanilla-format archives: a folder, a .dds and a .nif.
+        assert_eq!(name_hash("textures\\armor\\armoredcirclets", false), 0x204d4c61741e7473);
+        assert_eq!(name_hash("daedric_d.dds", true), 0x26238a516409dfe4);
+        assert_eq!(name_hash("Dwarven_Male.nif", true), 0x0e7003d9640cec65);
+    }
+
+    #[test]
+    fn an_archive_written_is_read_back_by_path_in_any_case() {
+        let path = std::env::temp_dir().join(format!("skyplug_write_archive_{}.bsa", std::process::id()));
+        let files = vec![
+            ("meshes/Arcanaeum/clothes/belt_1.nif".to_string(), b"belt one".to_vec()),
+            ("meshes/arcanaeum/clothes/belt_0.nif".to_string(), b"belt zero".to_vec()),
+            ("meshes/arcanaeum/armor/druid/top_1.nif".to_string(), vec![7; 1000]),
+            ("meshes\\arcanaeum\\a.nif".to_string(), Vec::new()),
+        ];
+        write_archive(&path, &files).unwrap();
+        let a = Archive::open(&path).unwrap();
+        assert_eq!(a.len(), 4);
+        assert_eq!(a.read_path("MESHES\\arcanaeum\\clothes\\Belt_1.nif").unwrap().unwrap(), b"belt one");
+        assert_eq!(a.read_path("meshes/arcanaeum/clothes/belt_0.nif").unwrap().unwrap(), b"belt zero");
+        assert_eq!(a.read_path("meshes/arcanaeum/armor/druid/top_1.nif").unwrap().unwrap(), vec![7; 1000]);
+        assert_eq!(a.read_path("meshes/arcanaeum/a.nif").unwrap().unwrap(), Vec::<u8>::new());
+        assert!(a.read_path("meshes/arcanaeum/none.nif").unwrap().is_none());
+        // Folders and files are sorted by hash, which is how the game finds them.
+        let bytes = std::fs::read(&path).unwrap();
+        let folders = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let hashes: Vec<u64> = (0..folders).map(|i| u64::from_le_bytes(bytes[36 + 24 * i..44 + 24 * i].try_into().unwrap())).collect();
+        assert!(hashes.windows(2).all(|w| w[0] < w[1]), "{hashes:x?}");
+        let _ = std::fs::remove_file(&path);
+        assert!(write_archive(&path, &[("a/b.nif".into(), vec![]), ("A\\B.nif".into(), vec![])]).is_err(), "the same path twice");
+    }
+
+    /// Writes a sample archive to `$SKYPLUG_SAMPLE_BSA`, for checking it against another reader.
+    #[test]
+    #[ignore = "writes where SKYPLUG_SAMPLE_BSA says"]
+    fn writes_a_sample_archive() {
+        let Some(path) = std::env::var_os("SKYPLUG_SAMPLE_BSA") else { return };
+        let files: Vec<(String, Vec<u8>)> = ["clothes/casualpirate/belt_1.nif", "clothes/casualpirate/belt_0.nif", "armor/druid/dx_druid_top_1.nif", "armor/druid/dx_druid_top_0.nif", "a/b/c.nif"]
+            .iter()
+            .map(|p| (format!("meshes/arcanaeum/{p}"), p.as_bytes().to_vec()))
+            .collect();
+        write_archive(path, &files).unwrap();
     }
 }

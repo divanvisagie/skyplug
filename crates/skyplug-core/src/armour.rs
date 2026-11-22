@@ -22,6 +22,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+mod group;
+pub use group::{GroupPlugin, GroupSpec};
+
 use crate::assets::AssetResolver;
 use crate::records::{PluginFile, Record, decode_text};
 
@@ -1211,6 +1214,108 @@ mod tests {
         // No model used: no plugin at all.
         let none = catalog.model_patch(&[("meshes/nothing_1.nif".to_string(), "meshes/x_1.nif".to_string())], "x").unwrap();
         assert!(none.bytes.is_empty() && none.addons == 0);
+    }
+
+    #[test]
+    fn a_group_is_one_new_armour_that_lists_the_addons_of_its_pieces() {
+        let (data, catalog) = install("group_plugin");
+        let key = |id: u32| FormKey { plugin: "Skyrim.esm".into(), id };
+        let spec = |object_id: u32, edid: &str, pieces: &[u32]| GroupSpec {
+            object_id,
+            editor_id: edid.into(),
+            name: format!("{edid} name"),
+            pieces: pieces.iter().map(|p| key(*p)).collect(),
+            value: None,
+            weight: None,
+            armour_rating: None,
+        };
+        // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
+        // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
+        let mut second = spec(0x801, "Second", &[0x201]);
+        second.value = Some(500);
+        second.weight = Some(2.5);
+        second.armour_rating = Some(30.0);
+        let plugin = catalog.group_plugin(&[spec(0x800, "IronAndOdd", &[0x200, 0x201]), second], "Test groups.").unwrap();
+        assert_eq!(plugin.masters, ["Skyrim.esm", "Mod.esp"]);
+        write(&data, "Arcanaeum Groups.esp", &plugin.bytes);
+        let file = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap();
+        assert!(file.is_light());
+        assert_eq!(file.masters, ["Skyrim.esm", "Mod.esp"]);
+        let list = file.records(b"ARMO").unwrap();
+        assert_eq!(list.records.len(), 2);
+        let one = &list.records[0];
+        // The new record is the plugin's own: its index is past the masters.
+        assert_eq!(one.form_id, 0x0200_0800);
+        assert_eq!(one.editor_id().as_deref(), Some("IronAndOdd"));
+        let addons: Vec<u32> = one.subrecords().filter(|s| s.is(b"MODL")).filter_map(|s| s.u32()).collect();
+        assert_eq!(addons, [0x100, 0x101, 0x102], "the addons of both pieces as the game would use them, in order");
+        let slots = one.subrecords().find(|s| s.is(b"BOD2")).and_then(|s| s.u32());
+        assert_eq!(slots, Some(0b1100), "the union of the slots");
+        // Without stats of their own the pieces' (here none) add up; with them, the group's own are written.
+        let two = &list.records[1];
+        let data_of = |r: &Record| r.subrecords().find(|s| s.is(b"DATA")).map(|s| s.data.to_vec()).unwrap();
+        assert_eq!(data_of(two), [500u32.to_le_bytes(), 2.5f32.to_le_bytes()].concat());
+        assert_eq!(two.subrecords().find(|s| s.is(b"DNAM")).and_then(|s| s.u32()), Some(3000));
+        // Read as an armour catalog with the plugin last, the group is an armour with its own name and both pieces' slots.
+        let after = ArmourCatalog::open(&data, &["Skyrim.esm", "Mod.esp", "Arcanaeum Groups.esp"].map(String::from));
+        let armours = after.armours_in("Arcanaeum Groups.esp", None).unwrap();
+        let group = armours.iter().find(|a| a.editor_id == "IronAndOdd").unwrap();
+        assert_eq!(group.name.as_deref(), Some("IronAndOdd name"));
+        assert_eq!(group.slots, 0b1100);
+        assert!(group.female.models.iter().any(|m| m.contains("cuirass_1.nif")), "{:?}", group.female.models);
+        // Mistakes are errors, and nothing is returned.
+        assert!(catalog.group_plugin(&[spec(0x7FF, "Low", &[0x200])], "x").is_err(), "an ID below a light plugin's range");
+        assert!(catalog.group_plugin(&[spec(0x1000, "High", &[0x200])], "x").is_err(), "an ID above it");
+        assert!(catalog.group_plugin(&[spec(0x800, "A", &[0x200]), spec(0x800, "B", &[0x201])], "x").is_err(), "an ID used twice");
+        assert!(catalog.group_plugin(&[spec(0x800, "None", &[0x5555])], "x").is_err(), "a piece that isn't there");
+        assert!(catalog.group_plugin(&[spec(0x800, "Empty", &[])], "x").is_err(), "no pieces");
+        assert!(catalog.group_plugin(&[], "x").unwrap().bytes.is_empty(), "no groups, no plugin");
+    }
+
+    /// With a real load order: the Druid cape and quiver belt as one group, written to `$OUT`; and how many of the load order's armours
+    /// the writer can use as the base of a group (the ones it refuses have a subrecord it does not know how to copy).
+    #[test]
+    #[ignore]
+    fn groups_can_be_made_from_the_armours_of_a_real_load_order() {
+        let data = std::path::PathBuf::from(std::env::var("DATA").expect("DATA=<Data dir>"));
+        let plugins = std::path::PathBuf::from(std::env::var("PLUGINS").expect("PLUGINS=<Plugins.txt>"));
+        let mut order: Vec<String> = crate::plugins::parse_plugins_txt(&plugins).unwrap().into_iter().filter(|e| e.active).map(|e| e.name).collect();
+        order.retain(|n| !n.eq_ignore_ascii_case("Arcanaeum Groups.esp"));
+        let catalog = ArmourCatalog::open(&data, &order);
+        let druid = catalog.armours_in("DX Druid Armor.esp", None).unwrap();
+        let key = |edid: &str| druid.iter().find(|a| a.editor_id == edid).unwrap().key.clone();
+        let spec = GroupSpec {
+            object_id: 0x800,
+            editor_id: "ArcGroupCapeAndBelt".into(),
+            name: "Druid Cape and Belt".into(),
+            pieces: vec![key("DX_Druid_QuiverBelt"), key("DX_Druid_Cape")],
+            value: None,
+            weight: None,
+            armour_rating: None,
+        };
+        let plugin = catalog.group_plugin(&[spec], "real").unwrap();
+        println!("cape and belt: {} bytes, masters {:?}", plugin.bytes.len(), plugin.masters);
+        if let Some(out) = std::env::var_os("OUT") {
+            std::fs::write(out, &plugin.bytes).unwrap();
+        }
+        // Every armour as a one-piece group, in batches that fit a light plugin's IDs.
+        let (mut ok, mut refused) = (0usize, std::collections::BTreeMap::<String, usize>::new());
+        let mut all = Vec::new();
+        for (name, _) in catalog.plugins_with_armours() {
+            all.extend(catalog.armours_in(&name, None).unwrap());
+        }
+        for a in &all {
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None };
+            match catalog.group_plugin(&[spec], "x") {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    let why = why.split(": ").last().unwrap_or(&why).to_string();
+                    *refused.entry(why).or_default() += 1;
+                }
+            }
+        }
+        println!("{} armours: {ok} usable as a base; refused: {refused:#?}", all.len());
     }
 
     #[test]

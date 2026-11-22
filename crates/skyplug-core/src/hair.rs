@@ -362,7 +362,15 @@ fn patched_record(src: &Source, index_of: &dyn Fn(&str) -> Option<usize>) -> Res
 
 /// A light plugin with these masters and records of the group `label`; empty if there are no records.
 pub(crate) fn build_plugin(masters: &[String], label: &[u8; 4], description: &str, records: &[Vec<u8>]) -> Vec<u8> {
-    if records.is_empty() {
+    build_plugin_groups(masters, description, &[(label, records)], 0x800)
+}
+
+/// A light plugin with these masters and these groups of records (`(label, records)`; groups with no records are left out); empty if
+/// there are no records at all. `next_object_id` is the header's next free ID: 0x800 when the plugin defines nothing new.
+pub(crate) fn build_plugin_groups(masters: &[String], description: &str, groups: &[(&[u8; 4], &[Vec<u8>])], next_object_id: u32) -> Vec<u8> {
+    let groups: Vec<_> = groups.iter().filter(|(_, records)| !records.is_empty()).collect();
+    let total: usize = groups.iter().map(|(_, records)| records.len()).sum();
+    if total == 0 {
         return Vec::new();
     }
     let sub = |kind: &[u8; 4], data: &[u8]| {
@@ -372,8 +380,8 @@ pub(crate) fn build_plugin(masters: &[String], label: &[u8; 4], description: &st
         o
     };
     let mut hedr = 1.71f32.to_le_bytes().to_vec();
-    hedr.extend_from_slice(&(records.len() as u32 + 1).to_le_bytes()); // the records and their group
-    hedr.extend_from_slice(&0x800u32.to_le_bytes()); // next object ID: nothing new is defined
+    hedr.extend_from_slice(&((total + groups.len()) as u32).to_le_bytes()); // the records and their groups
+    hedr.extend_from_slice(&next_object_id.to_le_bytes());
     let mut body = sub(b"HEDR", &hedr);
     body.extend(sub(b"CNAM", b"Arcanaeum\0"));
     let mut text = description.as_bytes().to_vec();
@@ -393,12 +401,14 @@ pub(crate) fn build_plugin(masters: &[String], label: &[u8; 4], description: &st
     out.extend_from_slice(&FORM_VERSION.to_le_bytes());
     out.extend_from_slice(&[0u8; 2]);
     out.extend(body);
-    let group: Vec<u8> = records.concat();
-    out.extend_from_slice(b"GRUP");
-    out.extend_from_slice(&((group.len() + 24) as u32).to_le_bytes());
-    out.extend_from_slice(label);
-    out.extend_from_slice(&[0u8; 12]);
-    out.extend(group);
+    for (label, records) in groups {
+        let group: Vec<u8> = records.concat();
+        out.extend_from_slice(b"GRUP");
+        out.extend_from_slice(&((group.len() + 24) as u32).to_le_bytes());
+        out.extend_from_slice(*label);
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend(group);
+    }
     out
 }
 

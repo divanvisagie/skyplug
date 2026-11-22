@@ -154,9 +154,15 @@ fn fields(ty: &str, data: &[u8]) -> Result<Fields> {
             f.strs.push(4);
             ensure!(data.len() >= 8, "an extra data block cut short");
         }
-        "BSXFlags" | "NiIntegerExtraData" | "BSInvMarker" => {
+        // Extra data with a name and nothing that points at another block (what follows the name is copied as it is).
+        "BSXFlags" | "NiIntegerExtraData" | "BSInvMarker" | "NiFloatExtraData" | "NiBooleanExtraData" | "BSBound" | "BSDecalPlacementVectorExtraData" | "BSConnectPoint::Parents" | "BSConnectPoint::Children" => {
             f.strs.push(0);
             ensure!(data.len() >= 4, "an extra data block cut short");
+        }
+        "BSBehaviorGraphExtraData" => {
+            f.strs.push(0);
+            f.strs.push(4); // the behaviour graph file
+            ensure!(data.len() >= 8, "an extra data block cut short");
         }
         other => bail!("a {other} block, which merging does not know how to renumber"),
     }
@@ -172,7 +178,10 @@ fn read_file(bytes: &[u8]) -> Result<File> {
     ensure!(r.u8()? == 1, "big-endian NIFs aren't supported");
     let user_version = r.u32()?;
     let block_count = r.u32()? as usize;
-    ensure!(r.u32()? == BS_SSE, "not a Skyrim SE model");
+    let bs_version = r.u32()?;
+    if bs_version != BS_SSE {
+        return Err(super::LegacyFormat { bs_version }.into()); // callers can tell an older model from a broken one
+    }
     let mut export: [Vec<u8>; 3] = Default::default();
     for e in &mut export {
         let n = r.u8()? as usize;
@@ -608,6 +617,32 @@ mod tests {
         };
         assert_eq!(parts_of(&merge(&[&a], None).unwrap().bytes), [47, 32, 131, 5], "as they were");
         assert_eq!(parts_of(&merge(&[&a], Some(mask)).unwrap().bytes), [32, 32, 132, 5], "in the slots the model is worn in");
+    }
+
+    #[test]
+    fn extra_data_with_only_a_name_merges_and_an_older_model_is_refused_as_such() {
+        // A shape with a decal-placement extra data block, as a backpack's mesh has.
+        let mut decal = 2i32.to_le_bytes().to_vec(); // its name: the string "Decal"
+        decal.extend_from_slice(&[0u8; 8]);
+        let shape = {
+            let mut b = shape_block(1);
+            // one extra data reference (block 2) in place of none: rebuild with the list
+            let mut with = 1i32.to_le_bytes().to_vec();
+            with.extend_from_slice(&1u32.to_le_bytes());
+            with.extend_from_slice(&2i32.to_le_bytes());
+            with.extend_from_slice(&b.split_off(8));
+            with
+        };
+        let a = model(&["Scene Root", "Pack", "Decal"], &[("BSFadeNode", node_block(0, &[], &[1])), ("BSTriShape", shape), ("BSDecalPlacementVectorExtraData", decal)]);
+        let merged = merge(&[&a], None).unwrap();
+        let blocks = describe(&merged.bytes);
+        assert_eq!(blocks.iter().map(|(t, ..)| t.as_str()).collect::<Vec<_>>(), ["BSFadeNode", "BSTriShape", "BSDecalPlacementVectorExtraData"], "the extra data comes with its shape");
+        // A model of the older format is an error that says so.
+        let mut old = a.clone();
+        let at = old.windows(4).position(|w| w == BS_SSE.to_le_bytes()).unwrap();
+        old[at..at + 4].copy_from_slice(&83u32.to_le_bytes());
+        let err = merge(&[&old], None).unwrap_err();
+        assert!(err.downcast_ref::<super::super::LegacyFormat>().is_some(), "{err:#}");
     }
 
     /// A file under `data` found whatever the case of its folders and name (the files of a game on Linux are not all in one case).

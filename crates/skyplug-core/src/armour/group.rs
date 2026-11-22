@@ -34,6 +34,23 @@ pub struct GroupEnchantment {
     pub effects: Vec<GroupEffect>,
 }
 
+/// One component of a group's forge recipe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupIngredient {
+    pub item: FormKey,
+    pub count: u32,
+}
+
+/// How a group is made at the smithing forge: a construct-object record (`COBJ`) that makes one of the armour from these. It has no
+/// conditions, so anyone at a forge can make it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRecipe {
+    /// The record's ID in the plugin, `0x800..=0xFFF`, apart from every other record's.
+    pub object_id: u32,
+    pub editor_id: String,
+    pub ingredients: Vec<GroupIngredient>,
+}
+
 /// One group: a new armour made of `pieces`.
 #[derive(Debug, Clone)]
 pub struct GroupSpec {
@@ -51,6 +68,8 @@ pub struct GroupSpec {
     pub armour_rating: Option<f32>,
     /// `None`, or one with no effects: no enchantment.
     pub enchantment: Option<GroupEnchantment>,
+    /// `None`, or one with no ingredients: no recipe, so the armour can't be made at the forge.
+    pub recipe: Option<GroupRecipe>,
 }
 
 /// The plugin of groups.
@@ -67,7 +86,7 @@ const PLAIN: [&[u8; 4]; 9] = [b"OBND", b"MOD2", b"MO2T", b"MOD4", b"MO4T", b"ICO
 const FORMS: [&[u8; 4]; 6] = [b"RNAM", b"YNAM", b"ZNAM", b"ETYP", b"BIDS", b"BAMT"];
 const ALTS: [&[u8; 4]; 2] = [b"MO2S", b"MO4S"];
 
-fn u32_at(d: &[u8], o: usize) -> Option<u32> {
+pub(super) fn u32_at(d: &[u8], o: usize) -> Option<u32> {
     d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
@@ -120,6 +139,37 @@ fn enchantment_record(e: &GroupEnchantment, index_of: &dyn Fn(&str) -> Option<us
     Ok(out)
 }
 
+/// A group's recipe as a record: the components, the armour it makes (the group's own record) and the forge it is made at.
+fn recipe_record(r: &GroupRecipe, armour_id: u32, index_of: &dyn Fn(&str) -> Option<usize>, own_index: usize) -> Result<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut push = |kind: &[u8], data: &[u8]| {
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        body.extend_from_slice(data);
+    };
+    let mut name = r.editor_id.as_bytes().to_vec();
+    name.push(0);
+    push(b"EDID", &name);
+    push(b"COCT", &(r.ingredients.len() as u32).to_le_bytes());
+    for i in &r.ingredients {
+        let n = index_of(&i.item.plugin).with_context(|| format!("{} isn't among the plugin's masters", i.item.plugin))?;
+        push(b"CNTO", &[(((n as u32) << 24) | i.item.id).to_le_bytes(), i.count.to_le_bytes()].concat());
+    }
+    push(b"CNAM", &(((own_index as u32) << 24) | armour_id).to_le_bytes());
+    let forge = index_of(FORGE_PLUGIN).with_context(|| format!("{FORGE_PLUGIN} isn't among the plugin's masters"))?;
+    push(b"BNAM", &(((forge as u32) << 24) | FORGE_KEYWORD).to_le_bytes());
+    push(b"NAM1", &1u16.to_le_bytes());
+    let mut out = b"COBJ".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(((own_index as u32) << 24) | r.object_id).to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]); // version control
+    out.extend_from_slice(&crate::hair::FORM_VERSION.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 impl ArmourCatalog {
     /// The plugin of these groups. Nothing is written to disk; the bytes are for the caller to put where the plugin goes. Errors, with
     /// nothing returned, if a group's ID is out of range or used twice, a piece isn't in the load order, or the base piece has something
@@ -133,6 +183,12 @@ impl ArmourCatalog {
                 anyhow::ensure!((0x800..=0xFFF).contains(&e.object_id), "{}: the enchantment's ID {:X} is outside a light plugin's range 800..FFF", g.editor_id, e.object_id);
                 anyhow::ensure!(used.insert(e.object_id), "{}: the enchantment's ID {:X} is used by another record", g.editor_id, e.object_id);
                 anyhow::ensure!(!e.editor_id.is_empty() && !e.editor_id.contains('\0') && !e.name.contains('\0'), "{}: bad enchantment name", g.editor_id);
+            }
+            if let Some(r) = g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()) {
+                anyhow::ensure!((0x800..=0xFFF).contains(&r.object_id), "{}: the recipe's ID {:X} is outside a light plugin's range 800..FFF", g.editor_id, r.object_id);
+                anyhow::ensure!(used.insert(r.object_id), "{}: the recipe's ID {:X} is used by another record", g.editor_id, r.object_id);
+                anyhow::ensure!(!r.editor_id.is_empty() && !r.editor_id.contains('\0'), "{}: bad recipe name", g.editor_id);
+                anyhow::ensure!(r.ingredients.iter().all(|i| (1..=9999).contains(&i.count)), "{}: an ingredient's count is not between 1 and 9999", g.editor_id);
             }
             anyhow::ensure!(!g.pieces.is_empty(), "{}: a group needs a piece", g.editor_id);
             anyhow::ensure!(!g.editor_id.is_empty() && !g.editor_id.contains('\0') && !g.name.contains('\0'), "{}: bad name", g.editor_id);
@@ -169,6 +225,16 @@ impl ArmourCatalog {
             let name = name.with_context(|| format!("the magic effect {}:{:06X} isn't in the load order", e.effect.plugin, e.effect.id))?;
             needed.insert((position(&name), name));
         }
+        let recipes: Vec<&GroupRecipe> = groups.iter().filter_map(|g| g.recipe.as_ref()).filter(|r| !r.ingredients.is_empty()).collect();
+        if !recipes.is_empty() {
+            let mut plugins: Vec<&str> = recipes.iter().flat_map(|r| r.ingredients.iter().map(|i| i.item.plugin.as_str())).collect();
+            plugins.push(FORGE_PLUGIN);
+            for wanted in plugins {
+                let name = self.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(wanted)).map(|p| p.name.clone());
+                let name = name.with_context(|| format!("{wanted} isn't in the load order"))?;
+                needed.insert((position(&name), name));
+            }
+        }
         let masters: Vec<String> = needed.into_iter().map(|(_, m)| m).collect();
         anyhow::ensure!(masters.len() < 0xFE, "the plugin would need {} masters", masters.len());
         let index_of = |name: &str| masters.iter().position(|m| m.eq_ignore_ascii_case(name));
@@ -180,15 +246,25 @@ impl ArmourCatalog {
 
         let mut records = Vec::new();
         let mut enchantments = Vec::new();
+        let mut cobjs = Vec::new();
         for g in groups {
             records.push(self.group_record(g, &found, &remap, masters.len()).with_context(|| format!("the group {}", g.editor_id))?);
             if let Some(e) = g.enchantment.as_ref().filter(|e| !e.effects.is_empty()) {
                 enchantments.push(enchantment_record(e, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the enchantment of {}", g.editor_id))?);
             }
         }
-        let ids = groups.iter().flat_map(|g| std::iter::once(g.object_id).chain(g.enchantment.as_ref().filter(|e| !e.effects.is_empty()).map(|e| e.object_id)));
+        for g in groups {
+            if let Some(r) = g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()) {
+                cobjs.push(recipe_record(r, g.object_id, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the recipe of {}", g.editor_id))?);
+            }
+        }
+        let ids = groups.iter().flat_map(|g| {
+            std::iter::once(g.object_id)
+                .chain(g.enchantment.as_ref().filter(|e| !e.effects.is_empty()).map(|e| e.object_id))
+                .chain(g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()).map(|r| r.object_id))
+        });
         let next = ids.max().unwrap_or(0x7FF) + 1;
-        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMO", &records)], next);
+        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMO", &records), (b"COBJ", &cobjs)], next);
         Ok(GroupPlugin { bytes, masters })
     }
 

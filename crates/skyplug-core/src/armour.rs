@@ -23,7 +23,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 mod group;
-pub use group::{GroupEffect, GroupEnchantment, GroupPlugin, GroupSpec};
+mod recipe;
+pub use group::{GroupEffect, GroupEnchantment, GroupIngredient, GroupPlugin, GroupRecipe, GroupSpec};
+pub use recipe::{Ingredient, Recipe, FORGE_KEYWORD, FORGE_PLUGIN};
 
 use crate::assets::AssetResolver;
 use crate::records::{PluginFile, Record, decode_text};
@@ -1234,6 +1236,7 @@ mod tests {
             weight: None,
             armour_rating: None,
             enchantment: None,
+            recipe: None,
         };
         // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
         // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
@@ -1302,6 +1305,19 @@ mod tests {
             .flat_map(|edid| druid.iter().find(|a| a.editor_id == *edid).unwrap().stats.enchantment.clone().unwrap().effects)
             .map(|e| GroupEffect { effect: e.effect, magnitude: e.magnitude, area: e.area, duration: e.duration })
             .collect();
+        // The recipes of the two added up, item by item.
+        let all = catalog.forge_recipes(None);
+        let mut sum: Vec<GroupIngredient> = Vec::new();
+        for edid in ["DX_Druid_QuiverBelt", "DX_Druid_Cape"] {
+            let piece = druid.iter().find(|a| a.editor_id == edid).unwrap();
+            for i in &all[&piece.key].ingredients {
+                match sum.iter_mut().find(|s| s.item == i.item) {
+                    Some(s) => s.count += i.count,
+                    None => sum.push(GroupIngredient { item: i.item.clone(), count: i.count }),
+                }
+            }
+        }
+        let recipe = Some(GroupRecipe { object_id: 0x802, editor_id: "ArcGroupCapeAndBeltRecipe".into(), ingredients: sum });
         let spec = GroupSpec {
             object_id: 0x800,
             editor_id: "ArcGroupCapeAndBelt".into(),
@@ -1311,7 +1327,15 @@ mod tests {
             weight: None,
             armour_rating: None,
             enchantment: Some(GroupEnchantment { object_id: 0x801, editor_id: "ArcGroupCapeAndBeltEnch".into(), name: String::new(), effects }),
+            recipe,
         };
+        let started = std::time::Instant::now();
+        let recipes = catalog.forge_recipes(None);
+        println!("{} forge recipes in {:?}", recipes.len(), started.elapsed());
+        for edid in ["DX_Druid_Cape", "DX_Druid_QuiverBelt"] {
+            let a = druid.iter().find(|a| a.editor_id == edid).unwrap();
+            println!("{edid}: {:?}", recipes.get(&a.key).map(|r| r.ingredients.iter().map(|i| format!("{} x{}", i.name, i.count)).collect::<Vec<_>>()));
+        }
         let plugin = catalog.group_plugin(&[spec], "real").unwrap();
         println!("cape and belt: {} bytes, masters {:?}", plugin.bytes.len(), plugin.masters);
         if let Some(out) = std::env::var_os("OUT") {
@@ -1324,7 +1348,7 @@ mod tests {
             all.extend(catalog.armours_in(&name, None).unwrap());
         }
         for a in &all {
-            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None };
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None };
             match catalog.group_plugin(&[spec], "x") {
                 Ok(_) => ok += 1,
                 Err(e) => {
@@ -1350,6 +1374,7 @@ mod tests {
             weight: None,
             armour_rating: None,
             enchantment: ench,
+            recipe: None,
         };
         let ench = GroupEnchantment { object_id: 0x801, editor_id: "EnchantedEnch".into(), name: "Set Enchant".into(), effects: vec![fx(0x500, 25.0, 0), fx(0x501, 10.0, 0)] };
         let plugin = catalog.group_plugin(&[spec(Some(ench.clone()))], "x").unwrap();
@@ -1395,6 +1420,103 @@ mod tests {
 
     fn u32_le(d: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(d[at..at + 4].try_into().unwrap())
+    }
+
+    /// A tiny Skyrim.esm with an armour, two ingredients and its forge and tempering recipes, and a mod that changes the forge recipe.
+    fn recipe_install(tag: &str) -> (std::path::PathBuf, ArmourCatalog) {
+        let data = temp_dir(tag).join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cobj = |form: u32, edid: &str, made: u32, bench: u32, parts: &[(u32, u32)]| {
+            let mut subs = vec![sub(b"EDID", &zstr(edid)), sub(b"COCT", &id(parts.len() as u32))];
+            subs.extend(parts.iter().map(|(item, n)| sub(b"CNTO", &[id(*item), id(*n)].concat())));
+            subs.push(sub(b"CNAM", &id(made)));
+            subs.push(sub(b"BNAM", &id(bench)));
+            subs.push(sub(b"NAM1", &1u16.to_le_bytes()));
+            record(b"COBJ", form, &subs, false)
+        };
+        let misc = |form: u32, name: &str| record(b"MISC", form, &[sub(b"EDID", &zstr(name)), sub(b"FULL", &zstr(name))], false);
+        let skyrim = plugin(
+            FLAG_MASTER,
+            &[],
+            &[
+                group(b"MISC", &[misc(0x300, "Iron Ingot"), misc(0x301, "Leather Strips")]),
+                group(b"ARMO", &[armo_rec(0x200, "ArmorIron", Some(&zstr("Iron Armor")), 0b100, &[]), armo_rec(0x201, "ArmorRobe", Some(&zstr("Robe")), 0b1000, &[])]),
+                group(b"COBJ", &[cobj(0x400, "RecipeIron", 0x200, FORGE_KEYWORD, &[(0x300, 3), (0x301, 5)]), cobj(0x401, "TemperIron", 0x200, 0x88108, &[(0x300, 1)])]),
+            ],
+        );
+        write(&data, "Skyrim.esm", &skyrim);
+        // The mod makes the iron armour with 4 ingots and 2 of its own ingot, and adds a misc item.
+        let modp = plugin(
+            0,
+            &["Skyrim.esm"],
+            &[group(b"MISC", &[misc(0x0100_0800, "Mod Ingot")]), group(b"COBJ", &[cobj(0x0000_0400, "RecipeIron", 0x200, FORGE_KEYWORD, &[(0x300, 4), (0x0100_0800, 2)])])],
+        );
+        write(&data, "Mod.esp", &modp);
+        let catalog = ArmourCatalog::open(&data, &["Skyrim.esm", "Mod.esp"].map(String::from));
+        (data, catalog)
+    }
+
+    #[test]
+    fn the_forge_recipe_of_an_armour_is_what_the_last_plugin_says_and_tempering_is_not_one() {
+        let (_data, catalog) = recipe_install("forge_recipes");
+        let recipes = catalog.forge_recipes(None);
+        let iron = recipes.get(&FormKey { plugin: "skyrim.esm".into(), id: 0x200 }).expect("the iron armour has a recipe");
+        let parts: Vec<(&str, u32, u32)> = iron.ingredients.iter().map(|i| (i.name.as_str(), i.item.id, i.count)).collect();
+        assert_eq!(parts, [("Iron Ingot", 0x300, 4), ("Mod Ingot", 0x800, 2)], "the mod's version of the recipe, with names read from the records");
+        assert_eq!(iron.created, 1);
+        assert_eq!(iron.ingredients[1].item.plugin, "mod.esp");
+        assert!(!recipes.contains_key(&FormKey { plugin: "skyrim.esm".into(), id: 0x201 }), "no recipe, none");
+        // Without the mod: the game's own, and the tempering recipe at the grindstone is not read as the way to make it.
+        let plain = ArmourCatalog::open(&_data, &["Skyrim.esm".to_string()]);
+        let iron = &plain.forge_recipes(None)[&FormKey { plugin: "skyrim.esm".into(), id: 0x200 }];
+        assert_eq!(iron.ingredients.iter().map(|i| (i.name.as_str(), i.count)).collect::<Vec<_>>(), [("Iron Ingot", 3), ("Leather Strips", 5)]);
+    }
+
+    #[test]
+    fn a_group_can_be_made_at_the_forge_from_the_ingredients_it_is_given() {
+        let (data, catalog) = recipe_install("group_recipe");
+        let key = |plugin: &str, id: u32| FormKey { plugin: plugin.into(), id };
+        let spec = |recipe: Option<GroupRecipe>| GroupSpec {
+            object_id: 0x800,
+            editor_id: "Forged".into(),
+            name: "Forged set".into(),
+            pieces: vec![key("Skyrim.esm", 0x200)],
+            value: None,
+            weight: None,
+            armour_rating: None,
+            enchantment: None,
+            recipe,
+        };
+        let recipe = GroupRecipe {
+            object_id: 0x801,
+            editor_id: "ForgedRecipe".into(),
+            ingredients: vec![GroupIngredient { item: key("Skyrim.esm", 0x300), count: 7 }, GroupIngredient { item: key("mod.esp", 0x800), count: 2 }],
+        };
+        let plugin = catalog.group_plugin(&[spec(Some(recipe.clone()))], "x").unwrap();
+        write(&data, "Arcanaeum Groups.esp", &plugin.bytes);
+        let file = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap();
+        assert_eq!(file.masters, ["Skyrim.esm", "Mod.esp"], "the plugins of the ingredients and of the forge");
+        let own = file.masters.len() as u32;
+        let cobj = &file.records(b"COBJ").unwrap().records[0];
+        assert_eq!((cobj.form_id, cobj.editor_id().as_deref()), ((own << 24) | 0x801, Some("ForgedRecipe")));
+        assert_eq!(cobj.subrecords().find(|s| s.is(b"COCT")).and_then(|s| s.u32()), Some(2));
+        let parts: Vec<(u32, u32)> = cobj.subrecords().filter(|s| s.is(b"CNTO")).map(|s| (s.u32().unwrap(), u32_le(s.data, 4))).collect();
+        assert_eq!(parts, [(0x300, 7), (0x0100_0800, 2)], "items numbered by the plugin's masters");
+        assert_eq!(cobj.subrecords().find(|s| s.is(b"CNAM")).and_then(|s| s.u32()), Some((own << 24) | 0x800), "it makes the group's armour");
+        assert_eq!(cobj.subrecords().find(|s| s.is(b"BNAM")).and_then(|s| s.u32()), Some(FORGE_KEYWORD), "at the forge (Skyrim.esm is index 0)");
+        // The recipe has no conditions, and the plugin's next free ID is past all three records.
+        assert!(cobj.subrecords().all(|s| !s.is(b"CTDA")));
+        // No recipe, or one with no ingredients: no record.
+        for none in [None, Some(GroupRecipe { ingredients: vec![], ..recipe.clone() })] {
+            let plain = catalog.group_plugin(&[spec(none)], "x").unwrap();
+            write(&data, "Arcanaeum Groups.esp", &plain.bytes);
+            assert!(!PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap().has_group(b"COBJ"));
+        }
+        // Mistakes.
+        let bad = |r: GroupRecipe| catalog.group_plugin(&[spec(Some(r))], "x").is_err();
+        assert!(bad(GroupRecipe { object_id: 0x800, ..recipe.clone() }), "the group's own ID");
+        assert!(bad(GroupRecipe { ingredients: vec![GroupIngredient { item: key("Skyrim.esm", 0x300), count: 0 }], ..recipe.clone() }), "a count of nothing");
+        assert!(bad(GroupRecipe { ingredients: vec![GroupIngredient { item: key("Gone.esp", 0x300), count: 1 }], ..recipe }), "an item of a plugin that isn't there");
     }
 
     #[test]

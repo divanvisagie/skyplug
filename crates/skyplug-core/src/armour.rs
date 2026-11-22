@@ -26,7 +26,7 @@ mod choices;
 mod group;
 mod recipe;
 pub use choices::{EffectChoice, ItemChoice, ItemKind};
-pub use group::{GroupEffect, GroupEnchantment, GroupIngredient, GroupPlugin, GroupRecipe, GroupSpec};
+pub use group::{AddonModels, GroupModel, MergedBody, GroupEffect, GroupEnchantment, GroupIngredient, GroupPlugin, GroupRecipe, GroupSpec};
 pub use recipe::{Ingredient, Recipe, ARMOUR_TABLE_KEYWORD, FORGE_KEYWORD, FORGE_PLUGIN};
 
 use crate::assets::AssetResolver;
@@ -881,6 +881,9 @@ struct AddonCopy<'a> {
     editor_id: &'a str,
     form_id: u32,
     slots: u32,
+    /// Subrecords whose data is replaced as a whole: the model paths (`MOD2`, `MOD3`) as text, and the texture-swap lists (`MO2S`, `MO3S`)
+    /// already encoded with FormIDs numbered by the new plugin's masters.
+    replace: &'a [([u8; 4], Vec<u8>)],
 }
 
 /// An addon record with its model paths swapped, uncompressed and its FormIDs numbered by the patch's masters. With `copy`, the record is
@@ -901,6 +904,8 @@ fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swa
         } else if let (Some(copy), true) = (copy, s.is(b"BOD2") || s.is(b"BODT")) {
             // The slots are the first four bytes of either body template; the rest (the armour type) stays.
             data.get_mut(..4).context("a body template with no slots")?.copy_from_slice(&copy.slots.to_le_bytes());
+        } else if let Some((_, with)) = copy.and_then(|c| c.replace.iter().find(|(k, _)| s.is(k))) {
+            data = with.clone();
         } else if ARMA_MODELS.iter().any(|k| s.is(k)) {
             if let Some(to) = swap(&s.string()) {
                 data = to.into_bytes();
@@ -929,6 +934,16 @@ fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swa
         body.extend_from_slice(&s.kind);
         body.extend_from_slice(&(data.len() as u16).to_le_bytes());
         body.extend_from_slice(&data);
+    }
+    // What is to be replaced that the addon did not have is added (a model for a body it had none for).
+    if let Some(copy) = copy {
+        for (kind, with) in copy.replace {
+            if !src.record.subrecords().any(|s| s.is(kind)) {
+                body.extend_from_slice(kind);
+                body.extend_from_slice(&(with.len() as u16).to_le_bytes());
+                body.extend_from_slice(with);
+            }
+        }
     }
     let mut out = b"ARMA".to_vec();
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -1260,6 +1275,7 @@ mod tests {
             recipe: None,
             tempering: None,
             slots: None,
+            model: None,
         };
         // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
         // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
@@ -1354,6 +1370,7 @@ mod tests {
             tempering: None,
             // Slot 47 (the back, where backpacks go) left, 48 taken instead: the belt's addon is copied with it.
             slots: Some((1 << 16) | (1 << 18)),
+            model: None,
         };
         let started = std::time::Instant::now();
         let effects: Vec<EffectChoice> = catalog.magic_effects(None).into_iter().filter(|e| e.worn).collect();
@@ -1381,7 +1398,7 @@ mod tests {
             all.extend(catalog.armours_in(&name, None).unwrap());
         }
         for a in &all {
-            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None, tempering: None, slots: None };
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None, tempering: None, slots: None, model: None };
             match catalog.group_plugin(&[spec], "x") {
                 Ok(_) => ok += 1,
                 Err(e) => {
@@ -1410,6 +1427,7 @@ mod tests {
             recipe: None,
             tempering: None,
             slots: None,
+            model: None,
         };
         let ench = GroupEnchantment { object_id: 0x801, editor_id: "EnchantedEnch".into(), name: "Set Enchant".into(), effects: vec![fx(0x500, 25.0, 0), fx(0x501, 10.0, 0)] };
         let plugin = catalog.group_plugin(&[spec(Some(ench.clone()))], "x").unwrap();
@@ -1527,6 +1545,7 @@ mod tests {
             recipe,
             tempering: None,
             slots: None,
+            model: None,
         };
         let recipe = GroupRecipe {
             object_id: 0x801,
@@ -1688,6 +1707,7 @@ mod tests {
             recipe: None,
             tempering: None,
             slots,
+            model: None,
         };
         let read = |plugin: &GroupPlugin| {
             write(&data, "Arcanaeum Group Test.esp", &plugin.bytes);
@@ -1729,6 +1749,107 @@ mod tests {
         let err = catalog.group_plugin(&[spec(Some(slot(46)))], "x").unwrap_err();
         assert!(format!("{err:#}").contains("BeltAA") && format!("{err:#}").contains("no slot"), "{err:#}");
         assert!(catalog.group_plugin(&[spec(Some(0))], "x").is_err());
+    }
+
+    #[test]
+    fn a_group_with_a_merged_model_has_one_addon_with_the_merged_model_and_all_the_texture_swaps() {
+        let data = temp_dir("group_merged").join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        let slot = |n: u32| 1u32 << (n - 30);
+        let swap = |shape: &str, txst: u32, index: i32| {
+            let mut v = 1u32.to_le_bytes().to_vec();
+            v.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+            v.extend_from_slice(shape.as_bytes());
+            v.extend_from_slice(&txst.to_le_bytes());
+            v.extend_from_slice(&index.to_le_bytes());
+            v
+        };
+        // A belt (slot 47) with a texture swap on its shape "Strap", and a cape (slot 46) with one on its shape "Strap" too.
+        let arma = |form: u32, edid: &str, slots: u32, model: &str, alt: Vec<u8>| {
+            record(
+                b"ARMA",
+                form,
+                &[sub(b"EDID", &zstr(edid)), sub(b"BOD2", &[id(slots), id(1)].concat()), sub(b"RNAM", &id(0x19)), sub(b"MOD3", &zstr(model)), sub(b"MO3S", &alt), sub(b"MOD2", &zstr(model))],
+                false,
+            )
+        };
+        let skyrim = plugin(
+            FLAG_MASTER,
+            &[],
+            &[
+                group(b"ARMA", &[arma(0x100, "BeltAA", slot(47), "Armor\\Belt_1.nif", swap("Strap", 0x700, 0)), arma(0x101, "CapeAA", slot(46), "Armor\\Cape_1.nif", swap("Strap", 0x701, 2))]),
+                group(b"ARMO", &[armo_rec(0x200, "Belt", Some(&zstr("Belt")), slot(47), &[0x100]), armo_rec(0x201, "Cape", Some(&zstr("Cape")), slot(46), &[0x101])]),
+            ],
+        );
+        write(&data, "Skyrim.esm", &skyrim);
+        let catalog = ArmourCatalog::open(&data, &["Skyrim.esm".to_string()]);
+        let key = |id: u32| FormKey { plugin: "Skyrim.esm".into(), id };
+        let shape = |file: usize, name: &str, new_name: &str, index: u32| crate::nif::MergedShape { file, name: name.into(), new_name: new_name.into(), index };
+        let spec = |slots: Option<u32>| GroupSpec {
+            object_id: 0x800,
+            editor_id: "Backpacker".into(),
+            name: "Backpacker".into(),
+            pieces: vec![key(0x200), key(0x201)],
+            value: None,
+            weight: None,
+            armour_rating: None,
+            enchantment: None,
+            recipe: None,
+            tempering: None,
+            slots,
+            // The belt's shape was first and kept its name; the cape's was renamed, and is the third shape of the merged file.
+            model: Some(GroupModel {
+                female: Some(MergedBody { path: "meshes/arcanaeum/groups/x/backpacker_1.nif".into(), shapes: vec![shape(0, "Strap", "Strap", 0), shape(1, "Strap", "Strap_2", 2)] }),
+                male: None,
+            }),
+        };
+        let read = |plugin: &GroupPlugin| {
+            write(&data, "Arcanaeum Group Test.esp", &plugin.bytes);
+            PluginFile::open(data.join("Arcanaeum Group Test.esp")).unwrap()
+        };
+        let first_u32 = |r: &Record, k: &[u8; 4]| r.subrecords().find(|s| s.is(k)).and_then(|s| s.u32());
+        // The models to merge, one per addon for the default race, in the order of the pieces.
+        let models = catalog.group_models(&[key(0x200), key(0x201)]).unwrap();
+        assert_eq!(models.iter().map(|m| (m.piece, m.female.as_str(), m.male.as_str())).collect::<Vec<_>>(), [(0, "meshes/Armor/Belt_1.nif", "meshes/Armor/Belt_1.nif"), (1, "meshes/Armor/Cape_1.nif", "meshes/Armor/Cape_1.nif")]);
+        let file = read(&catalog.group_plugin(&[spec(None)], "x").unwrap());
+        let addons = file.records(b"ARMA").unwrap().records;
+        assert_eq!(addons.len(), 1, "one addon for the whole group");
+        let (addon, own) = (&addons[0], file.masters.len() as u32);
+        assert_eq!(addon.editor_id().as_deref(), Some("BackpackerAddon"));
+        assert_eq!(addon.subrecords().find(|s| s.is(b"MOD3")).map(|s| s.string()).as_deref(), Some("arcanaeum\\groups\\x\\backpacker_1.nif"), "the merged model for a woman");
+        assert_eq!(addon.subrecords().find(|s| s.is(b"MOD2")).map(|s| s.string()).as_deref(), Some("Armor\\Belt_1.nif"), "a body with no merged model keeps the first piece's");
+        assert_eq!(first_u32(addon, b"RNAM"), Some(0x19), "worn by the same races");
+        assert_eq!(first_u32(addon, b"BOD2"), Some(slot(46) | slot(47)), "the slots of the pieces, in the one addon");
+        // The texture swaps of both pieces are there, each on its shape in the merged file.
+        let alts = addon.subrecords().find(|s| s.is(b"MO3S")).unwrap().data.to_vec();
+        let mut at = 4;
+        let mut found = Vec::new();
+        for _ in 0..u32_le(&alts, 0) {
+            let len = u32_le(&alts, at) as usize;
+            let name = String::from_utf8(alts[at + 4..at + 4 + len].to_vec()).unwrap();
+            found.push((name, u32_le(&alts, at + 4 + len), u32_le(&alts, at + 8 + len) as i32));
+            at += 12 + len;
+        }
+        assert_eq!(found, [("Strap".to_string(), 0x700, 0), ("Strap_2".to_string(), 0x701, 2)]);
+        let armo = &file.records(b"ARMO").unwrap().records[0];
+        assert_eq!(armo.subrecords().filter(|s| s.is(b"MODL")).filter_map(|s| s.u32()).collect::<Vec<_>>(), [(own << 24) | 0x801], "the armour lists the one addon");
+        assert_eq!(first_u32(armo, b"BOD2"), Some(slot(46) | slot(47)));
+        // The group's own slots are the addon's and the armour's, whatever the pieces had: one model, so nothing is moved.
+        let file = read(&catalog.group_plugin(&[spec(Some(slot(46) | slot(60)))], "x").unwrap());
+        assert_eq!(first_u32(&file.records(b"ARMA").unwrap().records[0], b"BOD2"), Some(slot(46) | slot(60)));
+        assert_eq!(first_u32(&file.records(b"ARMO").unwrap().records[0], b"BOD2"), Some(slot(46) | slot(60)));
+        // Read as an armour catalog, with the plugin last, the group is worn as the merged model.
+        let after = ArmourCatalog::open(&data, &["Skyrim.esm", "Arcanaeum Group Test.esp"].map(String::from));
+        let worn = after.armours_in("Arcanaeum Group Test.esp", None).unwrap().remove(0);
+        assert_eq!(worn.female.models, ["meshes/arcanaeum/groups/x/backpacker_1.nif"]);
+        assert_eq!(worn.slots, slot(46) | slot(60));
+        // A piece with no addon for the default race can't be merged, and it is said.
+        let bad = plugin(FLAG_MASTER, &[], &[group(b"ARMA", &[record(b"ARMA", 0x100, &[sub(b"EDID", &zstr("X")), sub(b"RNAM", &id(0x13740)), sub(b"MOD3", &zstr("a.nif"))], false)]), group(b"ARMO", &[armo_rec(0x200, "A", Some(&zstr("A")), slot(47), &[0x100])])]);
+        write(&data, "Skyrim.esm", &bad);
+        let none = ArmourCatalog::open(&data, &["Skyrim.esm".to_string()]);
+        let mut one = spec(None);
+        one.pieces = vec![key(0x200)];
+        assert!(format!("{:#}", none.group_plugin(&[one], "x").unwrap_err()).contains("default race"));
     }
 
     #[test]

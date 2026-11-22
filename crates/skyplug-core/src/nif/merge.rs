@@ -20,6 +20,17 @@ pub struct Merged {
     pub bytes: Vec<u8>,
     /// Shapes that had to be renamed because another file had one of the name: `(file, name it had, name it has now)`.
     pub renamed: Vec<(usize, String, String)>,
+    /// Every shape of the merged file, in the order the file has them: which file it came from, the name it had, the name it has and its
+    /// number among the shapes (what an addon's texture swaps call the shape's index).
+    pub shapes: Vec<MergedShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedShape {
+    pub file: usize,
+    pub name: String,
+    pub new_name: String,
+    pub index: u32,
 }
 
 struct Raw {
@@ -301,6 +312,17 @@ pub fn merge(files: &[&[u8]]) -> Result<Merged> {
         }
     }
 
+    let shapes: Vec<MergedShape> = kept
+        .iter()
+        .filter(|&&g| layouts[block(g).0][block(g).1].shape)
+        .enumerate()
+        .map(|(index, &g)| {
+            let (n, i) = block(g);
+            let name = name_of(&parsed[n], &parsed[n].blocks[i], &layouts[n][i]);
+            MergedShape { file: n, new_name: new_name.get(&g).cloned().unwrap_or_else(|| name.clone()), name, index: index as u32 }
+        })
+        .collect();
+
     // The new file's strings, in the order they are first used.
     let mut table: Vec<String> = Vec::new();
     let mut table_at: HashMap<String, i32> = HashMap::new();
@@ -384,7 +406,7 @@ pub fn merge(files: &[&[u8]]) -> Result<Merged> {
     }
     file.extend_from_slice(&1u32.to_le_bytes());
     file.extend_from_slice(&number[&root].to_le_bytes());
-    Ok(Merged { bytes: file, renamed })
+    Ok(Merged { bytes: file, renamed, shapes })
 }
 
 #[cfg(test)]

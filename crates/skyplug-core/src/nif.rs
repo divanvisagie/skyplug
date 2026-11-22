@@ -35,7 +35,7 @@ use std::fmt;
 use anyhow::{Context, Result, ensure};
 
 mod merge;
-pub use merge::{Merged, merge};
+pub use merge::{Merged, MergedShape, merge};
 
 const VERSION_SSE: u32 = 0x1402_0007;
 const BS_SSE: u32 = 100;

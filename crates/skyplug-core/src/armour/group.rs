@@ -3,11 +3,36 @@
 //! An armour (`ARMO`) lists the addons (`ARMA`) it is worn as, and each addon has its own model and slots, so one armour can be worn as
 //! the models of several others without any mesh being joined. [`ArmourCatalog::group_plugin`] writes a light plugin of such armours:
 //! each is a copy of its first piece's record with a name and editor ID of its own, a new FormID, the addons of every piece, the union
-//! of their slots and keywords, and stats that are the pieces' sums unless the group says otherwise. The enchantment is not carried
-//! over (the first piece's would be a wrong one): a group has none until it is given one. The plugin has to load after the plugins the
-//! pieces come from, which are its masters.
+//! of their slots and keywords, and stats that are the pieces' sums unless the group says otherwise. The enchantment is the group's own:
+//! with a [`GroupEnchantment`] a new enchantment record (`ENCH`) of the given effects is written and the armour points at it; without
+//! one the armour has none (the first piece's would be a wrong one). The plugin has to load after the plugins the pieces and the
+//! effects come from, which are its masters.
 
 use super::*;
+
+/// One effect of a group's enchantment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupEffect {
+    /// The magic effect (`MGEF`), by the plugin that defines it.
+    pub effect: FormKey,
+    pub magnitude: f32,
+    /// In feet; 0 for none.
+    pub area: u32,
+    /// In seconds; 0 for as long as the item is worn.
+    pub duration: u32,
+}
+
+/// What a group is enchanted with: a new enchantment record. An armour's enchantment always takes effect while it is worn (constant
+/// effect, on the wearer). Conditions an original effect had are not copied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupEnchantment {
+    /// The record's ID in the plugin, `0x800..=0xFFF`, apart from every group's and every other enchantment's.
+    pub object_id: u32,
+    pub editor_id: String,
+    /// What the game shows before the effects; empty for none.
+    pub name: String,
+    pub effects: Vec<GroupEffect>,
+}
 
 /// One group: a new armour made of `pieces`.
 #[derive(Debug, Clone)]
@@ -24,6 +49,8 @@ pub struct GroupSpec {
     pub weight: Option<f32>,
     /// As the game shows it (the record stores it times 100).
     pub armour_rating: Option<f32>,
+    /// `None`, or one with no effects: no enchantment.
+    pub enchantment: Option<GroupEnchantment>,
 }
 
 /// The plugin of groups.
@@ -49,6 +76,50 @@ fn find<'a>(found: &'a HashMap<(String, u32), (usize, Record)>, k: &FormKey) -> 
     found.get(&(k.plugin.to_ascii_lowercase(), k.id)).with_context(|| format!("the armour {}:{:06X} isn't in the load order", k.plugin, k.id))
 }
 
+/// A group's enchantment as a record: the name, the settings of an armour's enchantment (constant effect, on the wearer, no charge) and
+/// its effects.
+fn enchantment_record(e: &GroupEnchantment, index_of: &dyn Fn(&str) -> Option<usize>, own_index: usize) -> Result<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut push = |kind: &[u8], data: &[u8]| {
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        body.extend_from_slice(data);
+    };
+    let zstr = |s: &str| {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    };
+    push(b"EDID", &zstr(&e.editor_id));
+    push(b"OBND", &[0u8; 12]);
+    if !e.name.is_empty() {
+        push(b"FULL", &zstr(&e.name));
+    }
+    // Cost, flags, cast type (constant effect), amount, target (self), type (enchantment), charge time, base enchantment, worn restrictions.
+    let mut enit = Vec::with_capacity(36);
+    for v in [0u32, 0, 0, 0, 0, 6] {
+        enit.extend_from_slice(&v.to_le_bytes());
+    }
+    enit.extend_from_slice(&0f32.to_le_bytes());
+    enit.extend_from_slice(&[0u8; 8]);
+    push(b"ENIT", &enit);
+    for fx in &e.effects {
+        anyhow::ensure!(fx.magnitude.is_finite() && fx.magnitude >= 0.0, "an effect has the magnitude {}", fx.magnitude);
+        let n = index_of(&fx.effect.plugin).with_context(|| format!("{} isn't among the plugin's masters", fx.effect.plugin))?;
+        push(b"EFID", &(((n as u32) << 24) | fx.effect.id).to_le_bytes());
+        push(b"EFIT", &[fx.magnitude.to_le_bytes(), fx.area.to_le_bytes(), fx.duration.to_le_bytes()].concat());
+    }
+    let mut out = b"ENCH".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(((own_index as u32) << 24) | e.object_id).to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]); // version control
+    out.extend_from_slice(&crate::hair::FORM_VERSION.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 impl ArmourCatalog {
     /// The plugin of these groups. Nothing is written to disk; the bytes are for the caller to put where the plugin goes. Errors, with
     /// nothing returned, if a group's ID is out of range or used twice, a piece isn't in the load order, or the base piece has something
@@ -58,6 +129,11 @@ impl ArmourCatalog {
         for g in groups {
             anyhow::ensure!((0x800..=0xFFF).contains(&g.object_id), "{}: the ID {:X} is outside a light plugin's range 800..FFF", g.editor_id, g.object_id);
             anyhow::ensure!(used.insert(g.object_id), "{}: the ID {:X} is used by another group", g.editor_id, g.object_id);
+            if let Some(e) = g.enchantment.as_ref().filter(|e| !e.effects.is_empty()) {
+                anyhow::ensure!((0x800..=0xFFF).contains(&e.object_id), "{}: the enchantment's ID {:X} is outside a light plugin's range 800..FFF", g.editor_id, e.object_id);
+                anyhow::ensure!(used.insert(e.object_id), "{}: the enchantment's ID {:X} is used by another record", g.editor_id, e.object_id);
+                anyhow::ensure!(!e.editor_id.is_empty() && !e.editor_id.contains('\0') && !e.name.contains('\0'), "{}: bad enchantment name", g.editor_id);
+            }
             anyhow::ensure!(!g.pieces.is_empty(), "{}: a group needs a piece", g.editor_id);
             anyhow::ensure!(!g.editor_id.is_empty() && !g.editor_id.contains('\0') && !g.name.contains('\0'), "{}: bad name", g.editor_id);
         }
@@ -88,6 +164,11 @@ impl ArmourCatalog {
                 needed.insert((position(m), m.clone()));
             }
         }
+        for e in groups.iter().filter_map(|g| g.enchantment.as_ref()).flat_map(|e| &e.effects) {
+            let name = self.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(&e.effect.plugin)).map(|p| p.name.clone());
+            let name = name.with_context(|| format!("the magic effect {}:{:06X} isn't in the load order", e.effect.plugin, e.effect.id))?;
+            needed.insert((position(&name), name));
+        }
         let masters: Vec<String> = needed.into_iter().map(|(_, m)| m).collect();
         anyhow::ensure!(masters.len() < 0xFE, "the plugin would need {} masters", masters.len());
         let index_of = |name: &str| masters.iter().position(|m| m.eq_ignore_ascii_case(name));
@@ -98,11 +179,16 @@ impl ArmourCatalog {
         };
 
         let mut records = Vec::new();
+        let mut enchantments = Vec::new();
         for g in groups {
             records.push(self.group_record(g, &found, &remap, masters.len()).with_context(|| format!("the group {}", g.editor_id))?);
+            if let Some(e) = g.enchantment.as_ref().filter(|e| !e.effects.is_empty()) {
+                enchantments.push(enchantment_record(e, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the enchantment of {}", g.editor_id))?);
+            }
         }
-        let next = groups.iter().map(|g| g.object_id).max().unwrap_or(0x7FF) + 1;
-        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ARMO", &records)], next);
+        let ids = groups.iter().flat_map(|g| std::iter::once(g.object_id).chain(g.enchantment.as_ref().filter(|e| !e.effects.is_empty()).map(|e| e.object_id)));
+        let next = ids.max().unwrap_or(0x7FF) + 1;
+        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMO", &records)], next);
         Ok(GroupPlugin { bytes, masters })
     }
 
@@ -166,17 +252,30 @@ impl ArmourCatalog {
             body.extend_from_slice(data);
             Ok(())
         };
-        let (mut addons_done, mut data_done, mut rating_done) = (false, false, false);
+        let (mut addons_done, mut data_done, mut rating_done, mut eitm_done) = (false, false, false, false);
+        let enchantment = g.enchantment.as_ref().filter(|e| !e.effects.is_empty());
+        let base_has_eitm = base.subrecords().any(|s| s.is(b"EITM"));
         for s in base.subrecords() {
             let kind = &s.kind;
             if kind == b"EDID" {
                 push(kind, &zstr(&g.editor_id))?;
             } else if kind == b"FULL" {
                 push(kind, &zstr(&g.name))?;
+                // A base with no enchantment of its own still gets the group's, after its name.
+                if let Some(e) = enchantment.filter(|_| !base_has_eitm) {
+                    push(b"EITM", &(((own_index as u32) << 24) | e.object_id).to_le_bytes())?;
+                    eitm_done = true;
+                }
             } else if kind == b"DESC" {
                 push(kind, &zstr(""))?;
-            } else if kind == b"EITM" || kind == b"EAMT" {
-                // The enchantment is not carried over.
+            } else if kind == b"EITM" {
+                // The group's own enchantment, if it has one, in place of the piece's.
+                if let Some(e) = enchantment {
+                    push(kind, &(((own_index as u32) << 24) | e.object_id).to_le_bytes())?;
+                    eitm_done = true;
+                }
+            } else if kind == b"EAMT" {
+                // An armour's charge is not used: dropped with the piece's enchantment.
             } else if kind == b"BOD2" {
                 let mut data = s.data.to_vec();
                 data.get_mut(..4).context("a body template with no slots")?.copy_from_slice(&slots.to_le_bytes());
@@ -226,6 +325,9 @@ impl ArmourCatalog {
             }
         }
         // A base without these still gives the group what it needs.
+        if let (Some(e), false) = (enchantment, eitm_done) {
+            push(b"EITM", &(((own_index as u32) << 24) | e.object_id).to_le_bytes())?;
+        }
         if !addons_done {
             for a in &addons {
                 push(b"MODL", &a.to_le_bytes())?;

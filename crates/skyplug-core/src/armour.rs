@@ -23,7 +23,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 mod group;
-pub use group::{GroupPlugin, GroupSpec};
+pub use group::{GroupEffect, GroupEnchantment, GroupPlugin, GroupSpec};
 
 use crate::assets::AssetResolver;
 use crate::records::{PluginFile, Record, decode_text};
@@ -86,8 +86,8 @@ struct Magic {
     file: String,
     editor_id: String,
     name: Option<RawText>,
-    /// For an enchantment: each effect's record, magnitude and duration.
-    effects: Vec<(FormKey, f32, u32)>,
+    /// For an enchantment: each effect's record, magnitude, area and duration.
+    effects: Vec<(FormKey, f32, u32, u32)>,
 }
 
 /// String tables by plugin name, read when first needed while resolving names.
@@ -133,7 +133,11 @@ pub enum ArmourKind {
 pub struct EnchantEffect {
     /// The magic effect's name ("Fortify Sneak"), or its editor ID if it has none.
     pub name: String,
+    /// The magic effect's record (`MGEF`), by the plugin that defines it.
+    pub effect: FormKey,
     pub magnitude: f32,
+    /// The area of effect in feet, 0 for none.
+    pub area: u32,
     /// In seconds; 0 for an effect that lasts as long as the item is worn.
     pub duration: u32,
 }
@@ -543,11 +547,11 @@ impl ArmourCatalog {
         let effects = ench
             .effects
             .iter()
-            .map(|(effect, magnitude, duration)| {
+            .map(|(effect, magnitude, area, duration)| {
                 let name = self.magic.get(effect).map(|m| {
                     m.name.as_ref().and_then(|n| self.text(n, &m.file, resolver, tables)).unwrap_or_else(|| m.editor_id.clone())
                 });
-                EnchantEffect { name: name.unwrap_or_else(|| format!("{:06X}", effect.id)), magnitude: *magnitude, duration: *duration }
+                EnchantEffect { name: name.unwrap_or_else(|| format!("{:06X}", effect.id)), effect: effect.clone(), magnitude: *magnitude, area: *area, duration: *duration }
             })
             .collect();
         Some(Enchantment { name, effects })
@@ -754,14 +758,15 @@ fn read_magic(plugin: &PluginFile, r: &Record) -> Magic {
             b"EFID" => {
                 if let Some(f) = s.u32() {
                     let (plugin_name, id) = plugin.resolve(f);
-                    magic.effects.push((FormKey { plugin: plugin_name, id }, 0.0, 0));
+                    magic.effects.push((FormKey { plugin: plugin_name, id }, 0.0, 0, 0));
                 }
             }
             b"EFIT" => {
                 let at = |o: usize| s.data.get(o..o + 4).map(|b| <[u8; 4]>::try_from(b).unwrap());
-                if let (Some(last), Some(m), Some(d)) = (magic.effects.last_mut(), at(0), at(8)) {
+                if let (Some(last), Some(m), Some(a), Some(d)) = (magic.effects.last_mut(), at(0), at(4), at(8)) {
                     last.1 = f32::from_le_bytes(m);
-                    last.2 = u32::from_le_bytes(d);
+                    last.2 = u32::from_le_bytes(a);
+                    last.3 = u32::from_le_bytes(d);
                 }
             }
             _ => {}
@@ -1228,6 +1233,7 @@ mod tests {
             value: None,
             weight: None,
             armour_rating: None,
+            enchantment: None,
         };
         // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
         // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
@@ -1281,9 +1287,21 @@ mod tests {
         let plugins = std::path::PathBuf::from(std::env::var("PLUGINS").expect("PLUGINS=<Plugins.txt>"));
         let mut order: Vec<String> = crate::plugins::parse_plugins_txt(&plugins).unwrap().into_iter().filter(|e| e.active).map(|e| e.name).collect();
         order.retain(|n| !n.eq_ignore_ascii_case("Arcanaeum Groups.esp"));
+        // Plugins.txt does not list the base game's plugins; the game loads them first.
+        for (i, base) in ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"].iter().enumerate() {
+            if !order.iter().any(|n| n.eq_ignore_ascii_case(base)) {
+                order.insert(i, base.to_string());
+            }
+        }
         let catalog = ArmourCatalog::open(&data, &order);
         let druid = catalog.armours_in("DX Druid Armor.esp", None).unwrap();
         let key = |edid: &str| druid.iter().find(|a| a.editor_id == edid).unwrap().key.clone();
+        // The enchantment of the two together: every effect of both.
+        let effects: Vec<GroupEffect> = ["DX_Druid_QuiverBelt", "DX_Druid_Cape"]
+            .iter()
+            .flat_map(|edid| druid.iter().find(|a| a.editor_id == *edid).unwrap().stats.enchantment.clone().unwrap().effects)
+            .map(|e| GroupEffect { effect: e.effect, magnitude: e.magnitude, area: e.area, duration: e.duration })
+            .collect();
         let spec = GroupSpec {
             object_id: 0x800,
             editor_id: "ArcGroupCapeAndBelt".into(),
@@ -1292,6 +1310,7 @@ mod tests {
             value: None,
             weight: None,
             armour_rating: None,
+            enchantment: Some(GroupEnchantment { object_id: 0x801, editor_id: "ArcGroupCapeAndBeltEnch".into(), name: String::new(), effects }),
         };
         let plugin = catalog.group_plugin(&[spec], "real").unwrap();
         println!("cape and belt: {} bytes, masters {:?}", plugin.bytes.len(), plugin.masters);
@@ -1305,7 +1324,7 @@ mod tests {
             all.extend(catalog.armours_in(&name, None).unwrap());
         }
         for a in &all {
-            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None };
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None };
             match catalog.group_plugin(&[spec], "x") {
                 Ok(_) => ok += 1,
                 Err(e) => {
@@ -1316,6 +1335,66 @@ mod tests {
             }
         }
         println!("{} armours: {ok} usable as a base; refused: {refused:#?}", all.len());
+    }
+
+    #[test]
+    fn a_group_can_have_an_enchantment_of_its_own_made_of_the_effects_it_is_given() {
+        let (data, catalog) = install("group_enchant");
+        let fx = |id: u32, magnitude: f32, duration: u32| GroupEffect { effect: FormKey { plugin: "Skyrim.esm".into(), id }, magnitude, area: 0, duration };
+        let spec = |ench: Option<GroupEnchantment>| GroupSpec {
+            object_id: 0x800,
+            editor_id: "Enchanted".into(),
+            name: "Enchanted set".into(),
+            pieces: vec![FormKey { plugin: "Skyrim.esm".into(), id: 0x200 }],
+            value: None,
+            weight: None,
+            armour_rating: None,
+            enchantment: ench,
+        };
+        let ench = GroupEnchantment { object_id: 0x801, editor_id: "EnchantedEnch".into(), name: "Set Enchant".into(), effects: vec![fx(0x500, 25.0, 0), fx(0x501, 10.0, 0)] };
+        let plugin = catalog.group_plugin(&[spec(Some(ench.clone()))], "x").unwrap();
+        write(&data, "Arcanaeum Groups.esp", &plugin.bytes);
+        let file = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap();
+        // The enchantment is a record of the plugin's own, a constant effect on the wearer, with the effects in order.
+        let own = file.masters.len() as u32;
+        let enchs = file.records(b"ENCH").unwrap().records;
+        assert_eq!(enchs.len(), 1);
+        assert_eq!(enchs[0].form_id, (own << 24) | 0x801);
+        assert_eq!(enchs[0].editor_id().as_deref(), Some("EnchantedEnch"));
+        let sub = |r: &Record, k: &[u8; 4]| r.subrecords().find(|s| s.is(k)).map(|s| s.data.to_vec()).unwrap();
+        assert_eq!(sub(&enchs[0], b"FULL"), b"Set Enchant\0");
+        let enit = sub(&enchs[0], b"ENIT");
+        assert_eq!((enit.len(), u32_le(&enit, 8), u32_le(&enit, 16), u32_le(&enit, 20)), (36, 0, 0, 6), "constant effect, on the wearer, an enchantment");
+        let ids: Vec<u32> = enchs[0].subrecords().filter(|s| s.is(b"EFID")).filter_map(|s| s.u32()).collect();
+        assert_eq!(ids, [0x500, 0x501]);
+        let efit: Vec<f32> = enchs[0].subrecords().filter(|s| s.is(b"EFIT")).map(|s| f32::from_le_bytes(s.data[..4].try_into().unwrap())).collect();
+        assert_eq!(efit, [25.0, 10.0]);
+        // The armour points at it, and the plugin's next free ID is past both records.
+        let armo = &file.records(b"ARMO").unwrap().records[0];
+        assert_eq!(armo.subrecords().find(|s| s.is(b"EITM")).and_then(|s| s.u32()), Some((own << 24) | 0x801));
+        // Read as an armour catalog, the group is enchanted with those effects.
+        let after = ArmourCatalog::open(&data, &["Skyrim.esm", "Mod.esp", "Arcanaeum Groups.esp"].map(String::from));
+        let group = after.armours_in("Arcanaeum Groups.esp", None).unwrap().into_iter().find(|a| a.editor_id == "Enchanted").unwrap();
+        let e = group.stats.enchantment.expect("the group has an enchantment");
+        assert_eq!((e.name.as_str(), e.effects.len(), e.effects[0].magnitude, e.effects[1].magnitude), ("Set Enchant", 2, 25.0, 10.0));
+        // No enchantment, or one with no effects: none is written, and the armour has none (not its piece's).
+        for none in [None, Some(GroupEnchantment { effects: vec![], ..ench.clone() })] {
+            let plain = catalog.group_plugin(&[spec(none)], "x").unwrap();
+            write(&data, "Arcanaeum Groups.esp", &plain.bytes);
+            let f = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap();
+            assert!(!f.has_group(b"ENCH"));
+            assert!(f.records(b"ARMO").unwrap().records[0].subrecords().all(|s| !s.is(b"EITM")));
+        }
+        // Mistakes: an ID that is the group's own, or outside the range, or an effect from a plugin that isn't there.
+        let bad = |e: GroupEnchantment| catalog.group_plugin(&[spec(Some(e))], "x").is_err();
+        assert!(bad(GroupEnchantment { object_id: 0x800, ..ench.clone() }), "the group's own ID");
+        assert!(bad(GroupEnchantment { object_id: 0x1000, ..ench.clone() }), "out of the range");
+        assert!(bad(GroupEnchantment { effects: vec![GroupEffect { effect: FormKey { plugin: "Gone.esp".into(), id: 1 }, magnitude: 1.0, area: 0, duration: 0 }], ..ench.clone() }));
+        assert!(bad(GroupEnchantment { effects: vec![fx(0x500, f32::NAN, 0)], ..ench }), "a magnitude that is not a number");
+    }
+
+    fn u32_le(d: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(d[at..at + 4].try_into().unwrap())
     }
 
     #[test]
@@ -1364,7 +1443,7 @@ mod tests {
         assert_eq!(plate.keywords, ["ArmorMaterialIron", "000999"]);
         let ench = plate.enchantment.as_ref().unwrap();
         assert_eq!(ench.name, "EnchSneak", "an enchantment with no name of its own is named by its editor ID");
-        assert_eq!(ench.effects, [EnchantEffect { name: "Fortify Sneak".into(), magnitude: 15.0, duration: 0 }]);
+        assert_eq!(ench.effects, [EnchantEffect { name: "Fortify Sneak".into(), effect: FormKey { plugin: "stats.esp".into(), id: 0x500 }, magnitude: 15.0, area: 0, duration: 0 }]);
         let robe = &by("Robe").stats;
         assert_eq!(robe.kind, Some(ArmourKind::Clothing));
         assert!(robe.keywords.is_empty() && robe.enchantment.is_none());

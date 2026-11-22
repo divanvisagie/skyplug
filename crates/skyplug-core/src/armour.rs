@@ -868,15 +868,24 @@ impl ArmourCatalog {
         let index_of = |name: &str| masters.iter().position(|m| m.eq_ignore_ascii_case(name));
         let mut records = Vec::new();
         for (key, a) in &picked {
-            records.push(patched_addon(a, &index_of, &swap).with_context(|| format!("the armour addon {}:{:06X}", key.plugin, key.id))?);
+            records.push(patched_addon(a, &index_of, &swap, None).with_context(|| format!("the armour addon {}:{:06X}", key.plugin, key.id))?);
         }
         let bytes = crate::hair::build_plugin(&masters, b"ARMA", description, &records);
         Ok(ModelPatch { bytes, addons: records.len(), unused })
     }
 }
 
-/// An addon record with its model paths swapped, uncompressed and its FormIDs numbered by the patch's masters.
-fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swap: &dyn Fn(&str) -> Option<String>) -> Result<Vec<u8>> {
+/// What to make of an addon when it is copied as a new record of a plugin instead of overriding the original: its editor ID, its FormID
+/// (the plugin's own index and the ID in it) and the slots it takes.
+struct AddonCopy<'a> {
+    editor_id: &'a str,
+    form_id: u32,
+    slots: u32,
+}
+
+/// An addon record with its model paths swapped, uncompressed and its FormIDs numbered by the patch's masters. With `copy`, the record is
+/// a new one (its own editor ID, FormID and slots) rather than the original's override.
+fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swap: &dyn Fn(&str) -> Option<String>, copy: Option<&AddonCopy>) -> Result<Vec<u8>> {
     let remap = |form: u32| -> Result<u32> {
         let i = (form >> 24) as usize;
         let owner = src.masters.get(i).unwrap_or(&src.plugin);
@@ -886,7 +895,13 @@ fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swa
     let mut body = Vec::with_capacity(src.record.data().len());
     for s in src.record.subrecords() {
         let mut data = s.data.to_vec();
-        if ARMA_MODELS.iter().any(|k| s.is(k)) {
+        if let (Some(copy), true) = (copy, s.is(b"EDID")) {
+            data = copy.editor_id.as_bytes().to_vec();
+            data.push(0);
+        } else if let (Some(copy), true) = (copy, s.is(b"BOD2") || s.is(b"BODT")) {
+            // The slots are the first four bytes of either body template; the rest (the armour type) stays.
+            data.get_mut(..4).context("a body template with no slots")?.copy_from_slice(&copy.slots.to_le_bytes());
+        } else if ARMA_MODELS.iter().any(|k| s.is(k)) {
             if let Some(to) = swap(&s.string()) {
                 data = to.into_bytes();
                 data.push(0);
@@ -918,7 +933,11 @@ fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swa
     let mut out = b"ARMA".to_vec();
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&(src.record.flags & !crate::hair::COMPRESSED).to_le_bytes());
-    out.extend_from_slice(&remap(src.record.form_id)?.to_le_bytes());
+    let form_id = match copy {
+        Some(copy) => copy.form_id,
+        None => remap(src.record.form_id)?,
+    };
+    out.extend_from_slice(&form_id.to_le_bytes());
     out.extend_from_slice(&[0u8; 4]); // version control
     out.extend_from_slice(&crate::hair::FORM_VERSION.to_le_bytes());
     out.extend_from_slice(&[0u8; 2]);
@@ -1240,6 +1259,7 @@ mod tests {
             enchantment: None,
             recipe: None,
             tempering: None,
+            slots: None,
         };
         // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
         // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
@@ -1332,6 +1352,8 @@ mod tests {
             enchantment: Some(GroupEnchantment { object_id: 0x801, editor_id: "ArcGroupCapeAndBeltEnch".into(), name: String::new(), effects }),
             recipe,
             tempering: None,
+            // Slot 47 (the back, where backpacks go) left, 48 taken instead: the belt's addon is copied with it.
+            slots: Some((1 << 16) | (1 << 18)),
         };
         let started = std::time::Instant::now();
         let effects: Vec<EffectChoice> = catalog.magic_effects(None).into_iter().filter(|e| e.worn).collect();
@@ -1359,7 +1381,7 @@ mod tests {
             all.extend(catalog.armours_in(&name, None).unwrap());
         }
         for a in &all {
-            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None, tempering: None };
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None, tempering: None, slots: None };
             match catalog.group_plugin(&[spec], "x") {
                 Ok(_) => ok += 1,
                 Err(e) => {
@@ -1387,6 +1409,7 @@ mod tests {
             enchantment: ench,
             recipe: None,
             tempering: None,
+            slots: None,
         };
         let ench = GroupEnchantment { object_id: 0x801, editor_id: "EnchantedEnch".into(), name: "Set Enchant".into(), effects: vec![fx(0x500, 25.0, 0), fx(0x501, 10.0, 0)] };
         let plugin = catalog.group_plugin(&[spec(Some(ench.clone()))], "x").unwrap();
@@ -1503,6 +1526,7 @@ mod tests {
             enchantment: None,
             recipe,
             tempering: None,
+            slots: None,
         };
         let recipe = GroupRecipe {
             object_id: 0x801,
@@ -1630,6 +1654,81 @@ mod tests {
             [("Blue Mountain Flower".to_string(), ItemKind::Ingredient), ("Ebony Strips".to_string(), ItemKind::Misc), ("Iron Ingot".to_string(), ItemKind::Misc), ("leather".to_string(), ItemKind::Misc)],
             "miscellaneous items and ingredients with a name, sorted without regard to case"
         );
+    }
+
+    #[test]
+    fn a_group_can_leave_a_slot_and_its_addons_move_to_copies_that_take_the_slots_it_is_given_instead() {
+        let data = temp_dir("group_slots").join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        let slot = |n: u32| 1u32 << (n - 30);
+        // A belt on slot 47 (back) and a cape on slot 46, each with one addon that has its own slots and model.
+        let arma = |form: u32, edid: &str, slots: u32, model: &str| {
+            record(b"ARMA", form, &[sub(b"EDID", &zstr(edid)), sub(b"BOD2", &[id(slots), id(1)].concat()), sub(b"RNAM", &id(0x19)), sub(b"MOD3", &zstr(model)), sub(b"MOD2", &zstr(model))], false)
+        };
+        let skyrim = plugin(
+            FLAG_MASTER,
+            &[],
+            &[
+                group(b"ARMA", &[arma(0x100, "BeltAA", slot(47), "Armor\\Belt_1.nif"), arma(0x101, "CapeAA", slot(46), "Armor\\Cape_1.nif")]),
+                group(b"ARMO", &[armo_rec(0x200, "Belt", Some(&zstr("Belt")), slot(47), &[0x100]), armo_rec(0x201, "Cape", Some(&zstr("Cape")), slot(46), &[0x101])]),
+            ],
+        );
+        write(&data, "Skyrim.esm", &skyrim);
+        let catalog = ArmourCatalog::open(&data, &["Skyrim.esm".to_string()]);
+        let key = |id: u32| FormKey { plugin: "Skyrim.esm".into(), id };
+        let spec = |slots: Option<u32>| GroupSpec {
+            object_id: 0x800,
+            editor_id: "Backpacker".into(),
+            name: "Backpacker".into(),
+            pieces: vec![key(0x200), key(0x201)],
+            value: None,
+            weight: None,
+            armour_rating: None,
+            enchantment: None,
+            recipe: None,
+            tempering: None,
+            slots,
+        };
+        let read = |plugin: &GroupPlugin| {
+            write(&data, "Arcanaeum Group Test.esp", &plugin.bytes);
+            PluginFile::open(data.join("Arcanaeum Group Test.esp")).unwrap()
+        };
+        let first_u32 = |r: &Record, k: &[u8; 4]| r.subrecords().find(|s| s.is(k)).and_then(|s| s.u32());
+        // As the pieces are: nothing is copied, the armour lists the originals' addons, and takes both slots.
+        let plain = read(&catalog.group_plugin(&[spec(None)], "x").unwrap());
+        assert!(!plain.has_group(b"ARMA"));
+        let armo = &plain.records(b"ARMO").unwrap().records[0];
+        assert_eq!(armo.subrecords().filter(|s| s.is(b"MODL")).filter_map(|s| s.u32()).collect::<Vec<_>>(), [0x100, 0x101]);
+        assert_eq!(first_u32(armo, b"BOD2"), Some(slot(46) | slot(47)));
+        // The group leaves slot 47 for slot 48 (so a backpack can have 47): the belt's addon lost a slot, so it is copied with 48; the cape's
+        // is as it was.
+        let moved = read(&catalog.group_plugin(&[spec(Some(slot(46) | slot(48)))], "x").unwrap());
+        let copies = moved.records(b"ARMA").unwrap().records;
+        assert_eq!(copies.len(), 1, "only the addon that lost a slot is copied");
+        let (copy, own) = (&copies[0], moved.masters.len() as u32);
+        assert_eq!(copy.editor_id().as_deref(), Some("BackpackerAddon1"));
+        assert_eq!(copy.form_id, (own << 24) | 0x801, "an ID the group's own records do not use");
+        assert_eq!(first_u32(copy, b"BOD2"), Some(slot(48)));
+        assert_eq!(copy.subrecords().find(|s| s.is(b"MOD3")).map(|s| s.string()).as_deref(), Some("Armor\\Belt_1.nif"), "the same model");
+        assert_eq!(copy.subrecords().find(|s| s.is(b"BOD2")).map(|s| s.data[4..].to_vec()), Some(id(1)), "the armour type stays");
+        let armo = &moved.records(b"ARMO").unwrap().records[0];
+        assert_eq!(armo.subrecords().filter(|s| s.is(b"MODL")).filter_map(|s| s.u32()).collect::<Vec<_>>(), [(own << 24) | 0x801, 0x101], "the copy of the belt's addon, then the cape's own");
+        assert_eq!(first_u32(armo, b"BOD2"), Some(slot(46) | slot(48)), "the armour takes the slots it is given");
+        // Read as an armour catalog, with the plugin last, the group is on its slots and the original belt is as it was.
+        let after = ArmourCatalog::open(&data, &["Skyrim.esm", "Arcanaeum Group Test.esp"].map(String::from));
+        let group = after.armours_in("Arcanaeum Group Test.esp", None).unwrap().remove(0);
+        assert_eq!(group.slots, slot(46) | slot(48));
+        assert!(group.female.models.iter().any(|m| m.contains("belt_1.nif")), "{:?}", group.female.models);
+        let belt = after.armours_in("Skyrim.esm", None).unwrap().into_iter().find(|a| a.editor_id == "Belt").unwrap();
+        assert_eq!(belt.slots, slot(47), "the original belt still takes slot 47");
+        // Only adding a slot gives it to every addon, so both are copied.
+        let more = read(&catalog.group_plugin(&[spec(Some(slot(46) | slot(47) | slot(60)))], "x").unwrap());
+        let copies = more.records(b"ARMA").unwrap().records;
+        assert_eq!(copies.iter().map(|c| first_u32(c, b"BOD2").unwrap()).collect::<Vec<_>>(), [slot(47) | slot(60), slot(46) | slot(60)]);
+        // Leaving a slot with nowhere for the addon that was on it to go is said, and so is no slot at all.
+        let err = catalog.group_plugin(&[spec(Some(slot(46)))], "x").unwrap_err();
+        assert!(format!("{err:#}").contains("BeltAA") && format!("{err:#}").contains("no slot"), "{err:#}");
+        assert!(catalog.group_plugin(&[spec(Some(0))], "x").is_err());
     }
 
     #[test]

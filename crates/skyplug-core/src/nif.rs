@@ -34,6 +34,9 @@ use std::fmt;
 
 use anyhow::{Context, Result, ensure};
 
+mod merge;
+pub use merge::{Merged, merge};
+
 const VERSION_SSE: u32 = 0x1402_0007;
 const BS_SSE: u32 = 100;
 const BS_LE: u32 = 83;

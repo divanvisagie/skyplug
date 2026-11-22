@@ -73,6 +73,11 @@ pub struct GroupSpec {
     pub recipe: Option<GroupRecipe>,
     /// `None`, or one with no ingredients: the armour can't be improved at the armour workbench.
     pub tempering: Option<GroupRecipe>,
+    /// The slots the group takes, as the first-person slot mask (bit 0 is slot 30), when they are not the pieces' own. The group's armour
+    /// takes exactly these. The change from the pieces' slots is given to every addon: the slots taken away are taken from the addons that
+    /// had them, and the slots added go to those (or to every addon when none lost one). An addon whose slots change is copied into the
+    /// plugin as a record of its own, with the same model and textures; one left with no slot is an error, since it could not be worn.
+    pub slots: Option<u32>,
 }
 
 /// The plugin of groups.
@@ -214,6 +219,7 @@ impl ArmourCatalog {
                 anyhow::ensure!(r.ingredients.iter().all(|i| (1..=9999).contains(&i.count)), "{}: an ingredient's count is not between 1 and 9999", g.editor_id);
             }
             anyhow::ensure!(!g.pieces.is_empty(), "{}: a group needs a piece", g.editor_id);
+            anyhow::ensure!(g.slots != Some(0), "{}: a group with no slot can't be worn", g.editor_id);
             anyhow::ensure!(!g.editor_id.is_empty() && !g.editor_id.contains('\0') && !g.name.contains('\0'), "{}: bad name", g.editor_id);
         }
         if groups.is_empty() {
@@ -243,6 +249,21 @@ impl ArmourCatalog {
                 needed.insert((position(m), m.clone()));
             }
         }
+        // An addon copied for its slots brings the plugins it was read from and the ones it lists.
+        for g in groups.iter().filter(|g| g.slots.is_some()) {
+            for key in &g.pieces {
+                let (index, record) = find(&found, key)?;
+                let plugin = &self.plugins[*index];
+                for form in record.subrecords().filter(|s| s.is(b"MODL")).filter_map(|s| s.u32()) {
+                    let (owner, id) = plugin.resolve(form);
+                    if let Some(arma) = self.arma_records.get(&FormKey { plugin: owner, id }) {
+                        for m in arma.masters.iter().chain(std::iter::once(&arma.plugin)) {
+                            needed.insert((position(m), m.clone()));
+                        }
+                    }
+                }
+            }
+        }
         for e in groups.iter().filter_map(|g| g.enchantment.as_ref()).flat_map(|e| &e.effects) {
             let name = self.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(&e.effect.plugin)).map(|p| p.name.clone());
             let name = name.with_context(|| format!("the magic effect {}:{:06X} isn't in the load order", e.effect.plugin, e.effect.id))?;
@@ -270,8 +291,11 @@ impl ArmourCatalog {
         let mut records = Vec::new();
         let mut enchantments = Vec::new();
         let mut cobjs = Vec::new();
+        // IDs for the copies of addons: the ones the groups' own records do not use.
+        let mut free_ids = (0x800u32..=0xFFF).filter(|id| !used.contains(id));
+        let mut copies: Vec<(u32, Vec<u8>)> = Vec::new();
         for g in groups {
-            records.push(self.group_record(g, &found, &remap, masters.len()).with_context(|| format!("the group {}", g.editor_id))?);
+            records.push(self.group_record(g, &found, &remap, &|name: &str| index_of(name), masters.len(), &mut free_ids, &mut copies).with_context(|| format!("the group {}", g.editor_id))?);
             if let Some(e) = g.enchantment.as_ref().filter(|e| !e.effects.is_empty()) {
                 enchantments.push(enchantment_record(e, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the enchantment of {}", g.editor_id))?);
             }
@@ -289,8 +313,9 @@ impl ArmourCatalog {
                 .chain(g.enchantment.as_ref().filter(|e| !e.effects.is_empty()).map(|e| e.object_id))
                 .chain([g.recipe.as_ref(), g.tempering.as_ref()].into_iter().flatten().filter(|r| !r.ingredients.is_empty()).map(|r| r.object_id))
         });
-        let next = ids.max().unwrap_or(0x7FF) + 1;
-        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMO", &records), (b"COBJ", &cobjs)], next);
+        let next = ids.chain(copies.iter().map(|(id, _)| *id)).max().unwrap_or(0x7FF) + 1;
+        let addon_records: Vec<Vec<u8>> = copies.into_iter().map(|(_, record)| record).collect();
+        let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMA", &addon_records), (b"ARMO", &records), (b"COBJ", &cobjs)], next);
         Ok(GroupPlugin { bytes, masters })
     }
 
@@ -299,22 +324,20 @@ impl ArmourCatalog {
         g: &GroupSpec,
         found: &HashMap<(String, u32), (usize, Record)>,
         remap: &dyn Fn(&PluginFile, u32) -> Result<u32>,
+        index_of: &dyn Fn(&str) -> Option<usize>,
         own_index: usize,
+        free_ids: &mut dyn Iterator<Item = u32>,
+        copies: &mut Vec<(u32, Vec<u8>)>,
     ) -> Result<Vec<u8>> {
-        // What the pieces add up to: addons, slots, keywords and stats.
-        let (mut addons, mut keywords): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        // What the pieces add up to: addons (as the plugin and the FormID they are read from), slots, keywords and stats.
+        let (mut raw_addons, mut keywords): (Vec<(usize, u32)>, Vec<u32>) = (Vec::new(), Vec::new());
         let (mut slots, mut value, mut weight, mut rating) = (0u32, 0u32, 0f32, 0u32);
         for k in &g.pieces {
             let (index, record) = find(found, k)?;
             let plugin = &self.plugins[*index];
             for s in record.subrecords() {
                 match &s.kind {
-                    b"MODL" => {
-                        let form = remap(plugin, s.u32().context("an addon reference shorter than a FormID")?)?;
-                        if !addons.contains(&form) {
-                            addons.push(form);
-                        }
-                    }
+                    b"MODL" => raw_addons.push((*index, s.u32().context("an addon reference shorter than a FormID")?)),
                     b"BOD2" => slots |= u32_at(s.data, 0).context("a body template with no slots")?,
                     b"BODT" => anyhow::bail!("{}:{:06X} has the old body template (BODT), which this does not read", k.plugin, k.id),
                     b"KWDA" => {
@@ -332,6 +355,52 @@ impl ArmourCatalog {
                     b"DNAM" => rating += u32_at(s.data, 0).unwrap_or(0),
                     _ => {}
                 }
+            }
+        }
+        // The addons the armour lists. With the slots changed, each addon takes the change: the ones that lose a slot get the slots added, and
+        // one whose slots change is copied into this plugin with the new ones, so the original (and everything else that wears it) is as it was.
+        let mut addons: Vec<u32> = Vec::new();
+        let mut list = |form: u32| {
+            if !addons.contains(&form) {
+                addons.push(form);
+            }
+        };
+        match g.slots {
+            None => {
+                for (index, raw) in &raw_addons {
+                    list(remap(&self.plugins[*index], *raw)?);
+                }
+            }
+            Some(new) => {
+                let originals: Vec<(&PluginFile, u32, Option<&ArmaRecord>)> = raw_addons
+                    .iter()
+                    .map(|(index, raw)| {
+                        let plugin = &self.plugins[*index];
+                        let (owner, id) = plugin.resolve(*raw);
+                        (plugin, *raw, self.arma_records.get(&FormKey { plugin: owner, id }))
+                    })
+                    .collect();
+                // An addon's slots are its own record's; one the load order does not define has the armour's.
+                let mask_of = |arma: Option<&ArmaRecord>| arma.and_then(|a| a.record.subrecords().find(|s| s.is(b"BOD2") || s.is(b"BODT")).and_then(|s| u32_at(s.data, 0))).unwrap_or(slots);
+                let before = originals.iter().fold(0, |all, (_, _, a)| all | mask_of(*a));
+                let (removed, added) = (before & !new, new & !before);
+                for (plugin, raw, arma) in &originals {
+                    let mask = mask_of(*arma);
+                    let now = (mask & !removed) | if removed == 0 || mask & removed != 0 { added } else { 0 };
+                    let name = arma.and_then(|a| a.record.editor_id()).unwrap_or_else(|| format!("{raw:08X}"));
+                    anyhow::ensure!(now != 0, "the addon {name} would have no slot: give the group a slot for it to take");
+                    match arma {
+                        Some(arma) if now != mask => {
+                            let id = free_ids.next().context("the plugin has no room for the copy of an addon")?;
+                            let form_id = ((own_index as u32) << 24) | id;
+                            let editor_id = format!("{}Addon{}", g.editor_id, copies.len() + 1);
+                            copies.push((id, patched_addon(arma, index_of, &|_: &str| None, Some(&AddonCopy { editor_id: &editor_id, form_id, slots: now }))?));
+                            list(form_id);
+                        }
+                        _ => list(remap(plugin, *raw)?),
+                    }
+                }
+                slots = new;
             }
         }
         let value = g.value.unwrap_or(value);

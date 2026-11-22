@@ -60,6 +60,8 @@ struct Fields {
     name: Option<usize>,
     shape: bool,
     node: bool,
+    /// For a skin instance with body parts (`BSDismemberSkinInstance`): where each partition's body-part number (a 16-bit slot) is.
+    parts: Vec<usize>,
 }
 
 fn net(r: &mut Reader, f: &mut Fields) -> Result<()> {
@@ -128,6 +130,15 @@ fn fields(ty: &str, data: &[u8]) -> Result<Fields> {
             for _ in 0..n {
                 f.refs.push(r.p);
                 r.i32()?;
+            }
+            if ty == "BSDismemberSkinInstance" {
+                let partitions = r.u32()? as usize;
+                r.fits(partitions, 4)?;
+                for _ in 0..partitions {
+                    r.u16()?; // flags
+                    f.parts.push(r.p);
+                    r.u16()?;
+                }
             }
         }
         "NiSkinData" | "NiSkinPartition" | "BSShaderTextureSet" => {}
@@ -204,9 +215,28 @@ fn name_of(file: &File, block: &Raw, f: &Fields) -> String {
     f.name.map(|at| get_i32(&block.data, at)).and_then(|i| usize::try_from(i).ok()).and_then(|i| file.strings.get(i)).cloned().unwrap_or_default()
 }
 
+/// The body-part number a partition should have so that it is one of the `slots` (bit 0 is slot 30): the slot itself when it is one, else the
+/// lowest slot there is. Numbers 30 to 61 are slots and 130 to 161 are the same slots as the game's head parts number them; others are
+/// left as they are.
+fn retarget(part: u16, slots: u32) -> u16 {
+    let (base, slot) = match part {
+        30..=61 => (0u16, part - 30),
+        130..=161 => (100u16, part - 130),
+        _ => return part,
+    };
+    if slots == 0 || slots >> slot & 1 == 1 {
+        return part;
+    }
+    base + 30 + slots.trailing_zeros() as u16
+}
+
 /// Merge the models `files` (the first is the base) into one: all of their shapes under the first one's root. An error if a file is not a
 /// Skyrim SE model with one root, or has a kind of block merging does not know.
-pub fn merge(files: &[&[u8]]) -> Result<Merged> {
+///
+/// With `slots` (the slots the merged model is worn in, bit 0 being slot 30) every skin partition is given a slot that is one of them. The game
+/// hides a model's partitions that are in a slot something else being worn takes, so a partition left on a slot the armour does not take (a belt
+/// on the back slot, in an armour that has given it up so a backpack can be worn) disappears when that other thing is put on.
+pub fn merge(files: &[&[u8]], slots: Option<u32>) -> Result<Merged> {
     ensure!(!files.is_empty(), "there is nothing to merge");
     let parsed: Vec<File> = files.iter().enumerate().map(|(i, b)| read_file(b).with_context(|| format!("model {}", i + 1))).collect::<Result<_>>()?;
     let layouts: Vec<Vec<Fields>> = parsed
@@ -353,6 +383,12 @@ pub fn merge(files: &[&[u8]]) -> Result<Merged> {
             };
             set_i32(&mut data, at, new);
         }
+        if let Some(slots) = slots {
+            for &at in &lay.parts {
+                let old = u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+                data[at..at + 2].copy_from_slice(&retarget(old, slots).to_le_bytes());
+            }
+        }
         if g == root {
             // The root's children: the new list, in place of its own.
             let (start, end) = lay.children.unwrap();
@@ -436,10 +472,15 @@ mod tests {
 
     /// A shape block as far as merging reads one: the node part, a bounding sphere, no skin, shader or alpha property, and then data it ignores.
     fn shape_block(name: i32) -> Vec<u8> {
+        shape_with_skin(name, -1)
+    }
+
+    fn shape_with_skin(name: i32, skin: i32) -> Vec<u8> {
         let mut b = node_block(name, &[], &[]);
         b.truncate(b.len() - 8); // a shape has no children or effects
         b.extend_from_slice(&[0u8; 16]);
-        for _ in 0..3 {
+        b.extend_from_slice(&skin.to_le_bytes());
+        for _ in 0..2 {
             b.extend_from_slice(&(-1i32).to_le_bytes());
         }
         b.extend_from_slice(&[7u8; 12]);
@@ -525,21 +566,48 @@ mod tests {
                 ("BSXFlags", flags_block(4)),
             ],
         );
-        let merged = merge(&[&a, &b]).unwrap();
+        let merged = merge(&[&a, &b], None).unwrap();
         let blocks = describe(&merged.bytes);
         let summary: Vec<(&str, &str)> = blocks.iter().map(|(t, n, _)| (t.as_str(), n.as_str())).collect();
         assert_eq!(summary, [("BSFadeNode", "Scene Root"), ("NiNode", "Spine"), ("BSTriShape", "Body"), ("NiNode", "Hand"), ("BSTriShape", "Body_2")], "one Spine, the second Body renamed, B's root and extra data gone");
         assert_eq!(blocks[0].2, [1, 2, 3, 4], "the root has the children of both, the shared bone once");
         assert_eq!(merged.renamed, [(1, "Body".to_string(), "Body_2".to_string())]);
         // The result is a file in its own right: merging it with itself keeps one of everything and renames nothing it does not have to.
-        let again = merge(&[&merged.bytes]).unwrap();
+        let again = merge(&[&merged.bytes], None).unwrap();
         assert_eq!(describe(&again.bytes), blocks);
         // A model with a block merging does not know is refused, and the block is named.
         let odd = model(&["Scene Root"], &[("BSFadeNode", node_block(0, &[], &[1])), ("bhkBoxShape", vec![0; 8])]);
-        let err = merge(&[&a, &odd]).unwrap_err();
+        let err = merge(&[&a, &odd], None).unwrap_err();
         assert!(format!("{err:#}").contains("bhkBoxShape"), "{err:#}");
         // Nothing to merge is an error.
-        assert!(merge(&[]).is_err());
+        assert!(merge(&[], None).is_err());
+    }
+
+    #[test]
+    fn partitions_are_given_a_slot_the_merged_model_is_worn_in() {
+        let slot = |n: u32| 1u32 << (n - 30);
+        let mask = slot(32) | slot(46);
+        // A slot that is one of them stays; one that is not becomes the lowest there is; head parts follow the same slots; other numbers stay.
+        assert_eq!([32, 46, 47, 33, 60, 131, 134, 5, 200].map(|p| retarget(p, mask)), [32, 46, 32, 32, 32, 132, 132, 5, 200]);
+        assert_eq!(retarget(47, 0), 47, "no slots: nothing to move them to");
+
+        // A shape whose skin instance has partitions on 47, 32, head part 131 and a number that is none of them.
+        let mut skin = Vec::new();
+        for v in [-1i32, -1, -1, 0] {
+            skin.extend_from_slice(&v.to_le_bytes());
+        }
+        skin.extend_from_slice(&4u32.to_le_bytes());
+        for part in [47u16, 32, 131, 5] {
+            skin.extend_from_slice(&1u16.to_le_bytes());
+            skin.extend_from_slice(&part.to_le_bytes());
+        }
+        let a = model(&["Scene Root", "Belt"], &[("BSFadeNode", node_block(0, &[], &[1])), ("BSTriShape", shape_with_skin(1, 2)), ("BSDismemberSkinInstance", skin)]);
+        let parts_of = |bytes: &[u8]| -> Vec<u16> {
+            let f = read_file(bytes).unwrap();
+            f.blocks.iter().filter(|b| b.ty == "BSDismemberSkinInstance").flat_map(|b| fields(&b.ty, &b.data).unwrap().parts.into_iter().map(|at| u16::from_le_bytes(b.data[at..at + 2].try_into().unwrap()))).collect()
+        };
+        assert_eq!(parts_of(&merge(&[&a], None).unwrap().bytes), [47, 32, 131, 5], "as they were");
+        assert_eq!(parts_of(&merge(&[&a], Some(mask)).unwrap().bytes), [32, 32, 132, 5], "in the slots the model is worn in");
     }
 
     /// A file under `data` found whatever the case of its folders and name (the files of a game on Linux are not all in one case).
@@ -568,11 +636,16 @@ mod tests {
         let files: Vec<(String, Vec<u8>)> = wanted.iter().filter_map(|w| find(&data, w).map(|b| (w.to_string(), b))).collect();
         assert!(files.len() >= 2, "found only {} of the models", files.len());
         let originals: Vec<crate::nif::Nif> = files.iter().map(|(_, b)| crate::nif::parse(b).unwrap()).collect();
-        let merged = merge(&files.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>()).unwrap();
+        // The slots of the group the user wears them as (32, 46, 49, 53, 54, 60): no partition is left on another.
+        let slots: u32 = [32u32, 46, 49, 53, 54, 60].iter().fold(0, |m, n| m | 1 << (n - 30));
+        let merged = merge(&files.iter().map(|(_, b)| b.as_slice()).collect::<Vec<_>>(), Some(slots)).unwrap();
         if let Some(out) = std::env::var_os("OUT") {
             std::fs::write(out, &merged.bytes).unwrap();
         }
         let result = crate::nif::parse(&merged.bytes).unwrap();
+        let parts: std::collections::BTreeSet<u16> = crate::nif::parse(&merged.bytes).unwrap().meshes.iter().flat_map(|m| m.body_parts.clone()).collect();
+        println!("partition slots in the merged model: {parts:?}");
+        assert!(parts.iter().all(|&p| slots >> (p - 30) & 1 == 1 || !(30..=61).contains(&p)), "partitions outside the group's slots: {parts:?}");
         println!("{} models, {} shapes in, {} bytes out; renamed {:?}", files.len(), originals.iter().map(|n| n.meshes.len()).sum::<usize>(), merged.bytes.len(), merged.renamed);
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
         assert_eq!(result.meshes.len(), originals.iter().map(|n| n.meshes.len()).sum::<usize>(), "every shape is there");
@@ -583,13 +656,13 @@ mod tests {
                 assert_eq!((got.positions.len(), got.triangles.len()), (m.positions.len(), m.triangles.len()), "{now}: vertices and triangles");
                 assert_eq!(got.positions, m.positions, "{now}: the vertices are where they were");
                 assert_eq!(got.textures, m.textures, "{now}: the textures");
-                assert_eq!(got.body_parts, m.body_parts, "{now}: the slots the partitions are for");
+                assert_eq!(got.body_parts.len(), m.body_parts.len(), "{now}: the same partitions (their slots are set to the group's)");
                 assert_eq!(got.skinned, m.skinned);
                 let bones = |m: &crate::nif::Mesh| m.skin.as_ref().map(|s| s.bone_names().map(String::from).collect::<Vec<_>>());
                 assert_eq!(bones(got), bones(m), "{now}: the same bones in the same order");
             }
         }
         // And it is a file the merge can take again.
-        assert!(merge(&[&merged.bytes, &files[0].1]).is_ok());
+        assert!(merge(&[&merged.bytes, &files[0].1], None).is_ok());
     }
 }

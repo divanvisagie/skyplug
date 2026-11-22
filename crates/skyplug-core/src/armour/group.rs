@@ -292,6 +292,18 @@ impl ArmourCatalog {
         Ok(out)
     }
 
+    /// The slots the pieces' armours take together (bit 0 is slot 30): what a group takes when it is not given others.
+    pub fn group_slots(&self, pieces: &[FormKey]) -> Result<u32> {
+        let wanted: Vec<&FormKey> = pieces.iter().collect();
+        let found = self.find_armours(&wanted)?;
+        let mut slots = 0;
+        for key in pieces {
+            let (_, record) = find(&found, key)?;
+            slots |= record.subrecords().find(|s| s.is(b"BOD2")).and_then(|s| u32_at(s.data, 0)).with_context(|| format!("{}:{:06X} has no body template (BOD2)", key.plugin, key.id))?;
+        }
+        Ok(slots)
+    }
+
     /// The last version in the load order of each armour wanted, with the index of the plugin it is from.
     fn find_armours(&self, wanted: &[&FormKey]) -> Result<HashMap<(String, u32), (usize, Record)>> {
         let mut found: HashMap<(String, u32), (usize, Record)> = HashMap::new();

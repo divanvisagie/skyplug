@@ -10,6 +10,8 @@ use super::*;
 /// The workbench keyword of the smithing forge, `CraftingSmithingForge`, in Skyrim.esm.
 pub const FORGE_PLUGIN: &str = "Skyrim.esm";
 pub const FORGE_KEYWORD: u32 = 0x088105;
+/// The armour workbench, `CraftingSmithingArmorTable`, where armour is improved (tempered).
+pub const ARMOUR_TABLE_KEYWORD: u32 = 0x0ADB78;
 
 /// One component of a recipe.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +45,17 @@ impl ArmourCatalog {
     /// The forge recipe of every armour (or anything else) that has one, as the load order leaves it: a later plugin that changes a recipe
     /// wins, and one that moves it off the forge takes it away. `resolver` finds the string tables for the ingredients' names.
     pub fn forge_recipes(&self, resolver: Option<&AssetResolver>) -> HashMap<FormKey, Recipe> {
+        self.recipes_at(FORGE_KEYWORD, resolver)
+    }
+
+    /// The recipe of every armour at the armour workbench: what improving it takes. Its recipe "makes" the armour itself, from the
+    /// material that tempers it (one leather, one ingot).
+    pub fn tempering_recipes(&self, resolver: Option<&AssetResolver>) -> HashMap<FormKey, Recipe> {
+        self.recipes_at(ARMOUR_TABLE_KEYWORD, resolver)
+    }
+
+    /// The recipes at one of Skyrim.esm's workbenches, by the keyword's ID.
+    fn recipes_at(&self, bench: u32, resolver: Option<&AssetResolver>) -> HashMap<FormKey, Recipe> {
         let mut raws: HashMap<FormKey, Raw> = HashMap::new();
         for plugin in &self.plugins {
             if !plugin.has_group(b"COBJ") {
@@ -61,7 +74,7 @@ impl ArmourCatalog {
                 for s in r.subrecords() {
                     match &s.kind {
                         b"CNAM" => created = s.u32().map(key),
-                        b"BNAM" => forge = s.u32().map(key).is_some_and(|k| k.id == FORGE_KEYWORD && k.plugin.eq_ignore_ascii_case(FORGE_PLUGIN)),
+                        b"BNAM" => forge = s.u32().map(key).is_some_and(|k| k.id == bench && k.plugin.eq_ignore_ascii_case(FORGE_PLUGIN)),
                         b"NAM1" => count = s.data.get(..2).map_or(1, |b| u16::from_le_bytes([b[0], b[1]]) as u32),
                         b"CNTO" => {
                             if let (Some(item), Some(n)) = (s.u32(), super::group::u32_at(s.data, 4)) {

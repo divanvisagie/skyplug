@@ -41,8 +41,9 @@ pub struct GroupIngredient {
     pub count: u32,
 }
 
-/// How a group is made at the smithing forge: a construct-object record (`COBJ`) that makes one of the armour from these. It has no
-/// conditions, so anyone at a forge can make it.
+/// A group's recipe: a construct-object record (`COBJ`) from these ingredients. As [`GroupSpec::recipe`] it makes one of the armour at the
+/// smithing forge, with no conditions, so anyone at a forge can make it. As [`GroupSpec::tempering`] it is what improving the armour at
+/// the armour workbench takes, with the two conditions every armour's has: an enchanted item needs the Arcane Blacksmith perk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupRecipe {
     /// The record's ID in the plugin, `0x800..=0xFFF`, apart from every other record's.
@@ -70,6 +71,8 @@ pub struct GroupSpec {
     pub enchantment: Option<GroupEnchantment>,
     /// `None`, or one with no ingredients: no recipe, so the armour can't be made at the forge.
     pub recipe: Option<GroupRecipe>,
+    /// `None`, or one with no ingredients: the armour can't be improved at the armour workbench.
+    pub tempering: Option<GroupRecipe>,
 }
 
 /// The plugin of groups.
@@ -139,8 +142,10 @@ fn enchantment_record(e: &GroupEnchantment, index_of: &dyn Fn(&str) -> Option<us
     Ok(out)
 }
 
-/// A group's recipe as a record: the components, the armour it makes (the group's own record) and the forge it is made at.
-fn recipe_record(r: &GroupRecipe, armour_id: u32, index_of: &dyn Fn(&str) -> Option<usize>, own_index: usize) -> Result<Vec<u8>> {
+/// A group's recipe as a record: the components, the armour it makes (the group's own record) and where. `tempering`: at the armour
+/// workbench, for improving the armour, with the conditions that tempering an enchanted item needs the Arcane Blacksmith perk; otherwise at
+/// the forge, with none.
+fn recipe_record(r: &GroupRecipe, armour_id: u32, tempering: bool, index_of: &dyn Fn(&str) -> Option<usize>, own_index: usize) -> Result<Vec<u8>> {
     let mut body: Vec<u8> = Vec::new();
     let mut push = |kind: &[u8], data: &[u8]| {
         body.extend_from_slice(kind);
@@ -155,9 +160,27 @@ fn recipe_record(r: &GroupRecipe, armour_id: u32, index_of: &dyn Fn(&str) -> Opt
         let n = index_of(&i.item.plugin).with_context(|| format!("{} isn't among the plugin's masters", i.item.plugin))?;
         push(b"CNTO", &[(((n as u32) << 24) | i.item.id).to_le_bytes(), i.count.to_le_bytes()].concat());
     }
+    let skyrim = index_of(FORGE_PLUGIN).with_context(|| format!("{FORGE_PLUGIN} isn't among the plugin's masters"))? as u32;
+    if tempering {
+        // The conditions of every armour's tempering recipe: the item is not enchanted (function 659, "!= 1", or-ed with the next), or the
+        // player has the Arcane Blacksmith perk (HasPerk, function 448, Skyrim.esm 05218E). 32 bytes: the type, the value 1.0, the function,
+        // the parameters, who it is about and the third parameter.
+        let condition = |kind: u8, function: u16, param: u32| -> Vec<u8> {
+            let mut c = vec![kind, 0, 0, 0];
+            c.extend_from_slice(&1f32.to_le_bytes());
+            c.extend_from_slice(&function.to_le_bytes());
+            c.extend_from_slice(&[0, 0]);
+            c.extend_from_slice(&param.to_le_bytes());
+            c.extend_from_slice(&[0u8; 12]);
+            c.extend_from_slice(&u32::MAX.to_le_bytes());
+            c
+        };
+        push(b"CTDA", &condition(0x21, 659, 0));
+        push(b"CTDA", &condition(0x00, 448, (skyrim << 24) | 0x05218E));
+    }
     push(b"CNAM", &(((own_index as u32) << 24) | armour_id).to_le_bytes());
-    let forge = index_of(FORGE_PLUGIN).with_context(|| format!("{FORGE_PLUGIN} isn't among the plugin's masters"))?;
-    push(b"BNAM", &(((forge as u32) << 24) | FORGE_KEYWORD).to_le_bytes());
+    let bench = if tempering { ARMOUR_TABLE_KEYWORD } else { FORGE_KEYWORD };
+    push(b"BNAM", &((skyrim << 24) | bench).to_le_bytes());
     push(b"NAM1", &1u16.to_le_bytes());
     let mut out = b"COBJ".to_vec();
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -184,7 +207,7 @@ impl ArmourCatalog {
                 anyhow::ensure!(used.insert(e.object_id), "{}: the enchantment's ID {:X} is used by another record", g.editor_id, e.object_id);
                 anyhow::ensure!(!e.editor_id.is_empty() && !e.editor_id.contains('\0') && !e.name.contains('\0'), "{}: bad enchantment name", g.editor_id);
             }
-            if let Some(r) = g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()) {
+            for r in [g.recipe.as_ref(), g.tempering.as_ref()].into_iter().flatten().filter(|r| !r.ingredients.is_empty()) {
                 anyhow::ensure!((0x800..=0xFFF).contains(&r.object_id), "{}: the recipe's ID {:X} is outside a light plugin's range 800..FFF", g.editor_id, r.object_id);
                 anyhow::ensure!(used.insert(r.object_id), "{}: the recipe's ID {:X} is used by another record", g.editor_id, r.object_id);
                 anyhow::ensure!(!r.editor_id.is_empty() && !r.editor_id.contains('\0'), "{}: bad recipe name", g.editor_id);
@@ -225,7 +248,7 @@ impl ArmourCatalog {
             let name = name.with_context(|| format!("the magic effect {}:{:06X} isn't in the load order", e.effect.plugin, e.effect.id))?;
             needed.insert((position(&name), name));
         }
-        let recipes: Vec<&GroupRecipe> = groups.iter().filter_map(|g| g.recipe.as_ref()).filter(|r| !r.ingredients.is_empty()).collect();
+        let recipes: Vec<&GroupRecipe> = groups.iter().flat_map(|g| [g.recipe.as_ref(), g.tempering.as_ref()]).flatten().filter(|r| !r.ingredients.is_empty()).collect();
         if !recipes.is_empty() {
             let mut plugins: Vec<&str> = recipes.iter().flat_map(|r| r.ingredients.iter().map(|i| i.item.plugin.as_str())).collect();
             plugins.push(FORGE_PLUGIN);
@@ -255,13 +278,16 @@ impl ArmourCatalog {
         }
         for g in groups {
             if let Some(r) = g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()) {
-                cobjs.push(recipe_record(r, g.object_id, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the recipe of {}", g.editor_id))?);
+                cobjs.push(recipe_record(r, g.object_id, false, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the recipe of {}", g.editor_id))?);
+            }
+            if let Some(r) = g.tempering.as_ref().filter(|r| !r.ingredients.is_empty()) {
+                cobjs.push(recipe_record(r, g.object_id, true, &|name: &str| index_of(name), masters.len()).with_context(|| format!("the tempering recipe of {}", g.editor_id))?);
             }
         }
         let ids = groups.iter().flat_map(|g| {
             std::iter::once(g.object_id)
                 .chain(g.enchantment.as_ref().filter(|e| !e.effects.is_empty()).map(|e| e.object_id))
-                .chain(g.recipe.as_ref().filter(|r| !r.ingredients.is_empty()).map(|r| r.object_id))
+                .chain([g.recipe.as_ref(), g.tempering.as_ref()].into_iter().flatten().filter(|r| !r.ingredients.is_empty()).map(|r| r.object_id))
         });
         let next = ids.max().unwrap_or(0x7FF) + 1;
         let bytes = crate::hair::build_plugin_groups(&masters, description, &[(b"ENCH", &enchantments), (b"ARMO", &records), (b"COBJ", &cobjs)], next);

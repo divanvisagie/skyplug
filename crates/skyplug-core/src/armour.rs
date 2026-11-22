@@ -22,10 +22,12 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+mod choices;
 mod group;
 mod recipe;
+pub use choices::{EffectChoice, ItemChoice, ItemKind};
 pub use group::{GroupEffect, GroupEnchantment, GroupIngredient, GroupPlugin, GroupRecipe, GroupSpec};
-pub use recipe::{Ingredient, Recipe, FORGE_KEYWORD, FORGE_PLUGIN};
+pub use recipe::{Ingredient, Recipe, ARMOUR_TABLE_KEYWORD, FORGE_KEYWORD, FORGE_PLUGIN};
 
 use crate::assets::AssetResolver;
 use crate::records::{PluginFile, Record, decode_text};
@@ -1237,6 +1239,7 @@ mod tests {
             armour_rating: None,
             enchantment: None,
             recipe: None,
+            tempering: None,
         };
         // ArmorIron (slot bit 2, addons 100 101) and ArmorOdd (slot bit 3). Mod.esp, loading after, overrides ArmorOdd with the one addon 102
         // (Skyrim.esm's had 102 and 999): a group copies what the game would use, so it takes that, and Mod.esp is a master.
@@ -1328,7 +1331,15 @@ mod tests {
             armour_rating: None,
             enchantment: Some(GroupEnchantment { object_id: 0x801, editor_id: "ArcGroupCapeAndBeltEnch".into(), name: String::new(), effects }),
             recipe,
+            tempering: None,
         };
+        let started = std::time::Instant::now();
+        let effects: Vec<EffectChoice> = catalog.magic_effects(None).into_iter().filter(|e| e.worn).collect();
+        let items = catalog.ingredient_choices(None);
+        println!("{} armour effects and {} ingredient items in {:?}", effects.len(), items.len(), started.elapsed());
+        let find = |name: &str| effects.iter().find(|e| e.editor_id.to_lowercase().contains(name)).map(|e| (e.name.clone(), e.editor_id.clone()));
+        println!("fortify archery: {:?}; fortify health: {:?}", find("fortifyarchery"), find("abfortifyhealth"));
+        println!("some items: {:?}", items.iter().filter(|c| c.name.to_lowercase().contains("ingot")).take(5).map(|c| format!("{} ({:?})", c.name, c.kind)).collect::<Vec<_>>());
         let started = std::time::Instant::now();
         let recipes = catalog.forge_recipes(None);
         println!("{} forge recipes in {:?}", recipes.len(), started.elapsed());
@@ -1348,7 +1359,7 @@ mod tests {
             all.extend(catalog.armours_in(&name, None).unwrap());
         }
         for a in &all {
-            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None };
+            let spec = GroupSpec { object_id: 0x800, editor_id: "X".into(), name: "X".into(), pieces: vec![a.key.clone()], value: None, weight: None, armour_rating: None, enchantment: None, recipe: None, tempering: None };
             match catalog.group_plugin(&[spec], "x") {
                 Ok(_) => ok += 1,
                 Err(e) => {
@@ -1375,6 +1386,7 @@ mod tests {
             armour_rating: None,
             enchantment: ench,
             recipe: None,
+            tempering: None,
         };
         let ench = GroupEnchantment { object_id: 0x801, editor_id: "EnchantedEnch".into(), name: "Set Enchant".into(), effects: vec![fx(0x500, 25.0, 0), fx(0x501, 10.0, 0)] };
         let plugin = catalog.group_plugin(&[spec(Some(ench.clone()))], "x").unwrap();
@@ -1441,7 +1453,7 @@ mod tests {
             &[
                 group(b"MISC", &[misc(0x300, "Iron Ingot"), misc(0x301, "Leather Strips")]),
                 group(b"ARMO", &[armo_rec(0x200, "ArmorIron", Some(&zstr("Iron Armor")), 0b100, &[]), armo_rec(0x201, "ArmorRobe", Some(&zstr("Robe")), 0b1000, &[])]),
-                group(b"COBJ", &[cobj(0x400, "RecipeIron", 0x200, FORGE_KEYWORD, &[(0x300, 3), (0x301, 5)]), cobj(0x401, "TemperIron", 0x200, 0x88108, &[(0x300, 1)])]),
+                group(b"COBJ", &[cobj(0x400, "RecipeIron", 0x200, FORGE_KEYWORD, &[(0x300, 3), (0x301, 5)]), cobj(0x401, "TemperIron", 0x200, ARMOUR_TABLE_KEYWORD, &[(0x300, 1)])]),
             ],
         );
         write(&data, "Skyrim.esm", &skyrim);
@@ -1467,6 +1479,10 @@ mod tests {
         assert_eq!(iron.ingredients[1].item.plugin, "mod.esp");
         assert!(!recipes.contains_key(&FormKey { plugin: "skyrim.esm".into(), id: 0x201 }), "no recipe, none");
         // Without the mod: the game's own, and the tempering recipe at the grindstone is not read as the way to make it.
+        // Improving at the armour workbench is its own recipe for the same armour.
+        let tempering = catalog.tempering_recipes(None);
+        let t = &tempering[&FormKey { plugin: "skyrim.esm".into(), id: 0x200 }];
+        assert_eq!(t.ingredients.iter().map(|i| (i.name.as_str(), i.count)).collect::<Vec<_>>(), [("Iron Ingot", 1)]);
         let plain = ArmourCatalog::open(&_data, &["Skyrim.esm".to_string()]);
         let iron = &plain.forge_recipes(None)[&FormKey { plugin: "skyrim.esm".into(), id: 0x200 }];
         assert_eq!(iron.ingredients.iter().map(|i| (i.name.as_str(), i.count)).collect::<Vec<_>>(), [("Iron Ingot", 3), ("Leather Strips", 5)]);
@@ -1486,6 +1502,7 @@ mod tests {
             armour_rating: None,
             enchantment: None,
             recipe,
+            tempering: None,
         };
         let recipe = GroupRecipe {
             object_id: 0x801,
@@ -1496,6 +1513,25 @@ mod tests {
         write(&data, "Arcanaeum Groups.esp", &plugin.bytes);
         let file = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap();
         assert_eq!(file.masters, ["Skyrim.esm", "Mod.esp"], "the plugins of the ingredients and of the forge");
+        // Improving it at the armour workbench is a second record, with the conditions of every armour's.
+        let temper = GroupRecipe { object_id: 0x802, editor_id: "ForgedTemper".into(), ingredients: vec![GroupIngredient { item: key("Skyrim.esm", 0x300), count: 1 }] };
+        let mut both = spec(Some(recipe.clone()));
+        both.tempering = Some(temper.clone());
+        write(&data, "Arcanaeum Groups.esp", &catalog.group_plugin(&[both.clone()], "x").unwrap().bytes);
+        let two = PluginFile::open(data.join("Arcanaeum Groups.esp")).unwrap().records(b"COBJ").unwrap().records;
+        assert_eq!(two.len(), 2);
+        let t = two.iter().find(|r| r.editor_id().as_deref() == Some("ForgedTemper")).expect("the tempering record");
+        let own = file.masters.len() as u32;
+        assert_eq!(t.subrecords().find(|s| s.is(b"BNAM")).and_then(|s| s.u32()), Some(ARMOUR_TABLE_KEYWORD), "at the armour workbench");
+        assert_eq!(t.subrecords().find(|s| s.is(b"CNAM")).and_then(|s| s.u32()), Some((own << 24) | 0x800), "it is for the group's armour");
+        let conditions: Vec<Vec<u8>> = t.subrecords().filter(|s| s.is(b"CTDA")).map(|s| s.data.to_vec()).collect();
+        // The bytes of the two conditions on the game's own tempering recipes (the perk is Skyrim.esm's, index 0 here).
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(conditions.iter().map(|c| hex(c)).collect::<Vec<_>>(), ["210000000000803f9302000000000000000000000000000000000000ffffffff", "000000000000803fc00100008e210500000000000000000000000000ffffffff"]);
+        let forge = two.iter().find(|r| r.editor_id().as_deref() == Some("ForgedRecipe")).unwrap();
+        assert!(forge.subrecords().all(|s| !s.is(b"CTDA")), "the forge recipe has none");
+        // Two records take two IDs, and the group's own makes three; the next free one is past them.
+        assert!(catalog.group_plugin(&[GroupSpec { tempering: Some(GroupRecipe { object_id: 0x801, ..temper }), ..both }], "x").is_err(), "the forge recipe's ID");
         let own = file.masters.len() as u32;
         let cobj = &file.records(b"COBJ").unwrap().records[0];
         assert_eq!((cobj.form_id, cobj.editor_id().as_deref()), ((own << 24) | 0x801, Some("ForgedRecipe")));
@@ -1517,6 +1553,83 @@ mod tests {
         assert!(bad(GroupRecipe { object_id: 0x800, ..recipe.clone() }), "the group's own ID");
         assert!(bad(GroupRecipe { ingredients: vec![GroupIngredient { item: key("Skyrim.esm", 0x300), count: 0 }], ..recipe.clone() }), "a count of nothing");
         assert!(bad(GroupRecipe { ingredients: vec![GroupIngredient { item: key("Gone.esp", 0x300), count: 1 }], ..recipe }), "an item of a plugin that isn't there");
+    }
+
+    #[test]
+    fn the_effects_that_work_on_worn_armour_and_the_items_that_can_be_ingredients_can_be_listed_by_name() {
+        let data = temp_dir("choices").join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        // 152 bytes of MGEF data: the casting type is at 80 and the delivery at 84.
+        let mgef = |form: u32, edid: &str, name: Option<&str>, cast: u32, delivery: u32| {
+            let mut d = vec![0u8; 152];
+            d[80..84].copy_from_slice(&cast.to_le_bytes());
+            d[84..88].copy_from_slice(&delivery.to_le_bytes());
+            let mut subs = vec![sub(b"EDID", &zstr(edid))];
+            subs.extend(name.map(|n| sub(b"FULL", &zstr(n))));
+            subs.push(sub(b"DATA", &d));
+            record(b"MGEF", form, &subs, false)
+        };
+        // 36 bytes of ENIT: the casting type is at 8 and the delivery at 16; then a pair of EFID and EFIT for each effect.
+        let ench = |form: u32, edid: &str, name: Option<&str>, cast: u32, delivery: u32, effects: &[(u32, f32)]| {
+            let mut enit = vec![0u8; 36];
+            enit[8..12].copy_from_slice(&cast.to_le_bytes());
+            enit[16..20].copy_from_slice(&delivery.to_le_bytes());
+            let mut subs = vec![sub(b"EDID", &zstr(edid))];
+            subs.extend(name.map(|n| sub(b"FULL", &zstr(n))));
+            subs.push(sub(b"ENIT", &enit));
+            for (effect, magnitude) in effects {
+                subs.push(sub(b"EFID", &effect.to_le_bytes()));
+                subs.push(sub(b"EFIT", &[magnitude.to_le_bytes(), [0; 4], [0; 4]].concat()));
+            }
+            record(b"ENCH", form, &subs, false)
+        };
+        let item = |kind: &[u8; 4], form: u32, name: Option<&str>| {
+            let mut subs = vec![sub(b"EDID", &zstr(&format!("Item{form:X}")))];
+            subs.extend(name.map(|n| sub(b"FULL", &zstr(n))));
+            record(kind, form, &subs, false)
+        };
+        let skyrim = plugin(
+            FLAG_MASTER,
+            &[],
+            &[
+                group(b"MGEF", &[
+                    mgef(0x500, "FortifyArchery", Some("Fortify Archery"), 0, 0),
+                    mgef(0x501, "Firebolt", Some("Fire Damage"), 1, 2),
+                    mgef(0x502, "Hidden", None, 0, 0),
+                    mgef(0x503, "AbWaterbreathing", Some("Waterbreathing"), 0, 0),
+                ]),
+                group(b"MISC", &[item(b"MISC", 0x300, Some("Iron Ingot")), item(b"MISC", 0x301, None), item(b"MISC", 0x302, Some("leather"))]),
+                group(b"INGR", &[item(b"INGR", 0x310, Some("Blue Mountain Flower"))]),
+                group(b"ENCH", &[ench(0x400, "EnchConstant", Some("Archery and Breath"), 0, 0, &[(0x500, 25.0), (0x503, 10.0)]), ench(0x401, "EnchFired", Some("Fired"), 1, 2, &[(0x501, 5.0)]), ench(0x402, "EnchNoName", None, 0, 0, &[(0x503, 1.0)])]),
+            ],
+        );
+        write(&data, "Skyrim.esm", &skyrim);
+        // A mod makes the archery effect a spell that is fired, so it no longer works while worn, and adds an item.
+        let modp = plugin(0, &["Skyrim.esm"], &[group(b"MGEF", &[mgef(0x500, "FortifyArchery", Some("Fortify Archery"), 1, 0)]), group(b"MISC", &[item(b"MISC", 0x0100_0800, Some("Ebony Strips"))])]);
+        write(&data, "Mod.esp", &modp);
+        let catalog = ArmourCatalog::open(&data, &["Skyrim.esm", "Mod.esp"].map(String::from));
+        let all: Vec<(String, bool)> = catalog.magic_effects(None).into_iter().map(|e| (e.name, e.worn)).collect();
+        assert_eq!(
+            all,
+            [("Fire Damage".to_string(), false), ("Fortify Archery".to_string(), false), ("Waterbreathing".to_string(), true)],
+            "every effect with a name, sorted; a fired or aimed one, and one a mod changed to fired, are not marked as working while worn; a nameless one is left out"
+        );
+        let plain = ArmourCatalog::open(&data, &["Skyrim.esm".to_string()]);
+        let worn: Vec<String> = plain.magic_effects(None).into_iter().filter(|e| e.worn).map(|e| e.name).collect();
+        assert_eq!(worn, ["Fortify Archery", "Waterbreathing"], "the ones that work while worn");
+        // The enchantments armour can have: a constant effect on the wearer, with their effects; one with no name is named by its editor ID.
+        let enchantments: Vec<(String, Vec<(String, f32)>)> =
+            catalog.worn_enchantments(None).into_iter().map(|(_, e)| (e.name, e.effects.into_iter().map(|f| (f.name, f.magnitude)).collect())).collect();
+        assert_eq!(
+            enchantments,
+            [("Archery and Breath".to_string(), vec![("Fortify Archery".to_string(), 25.0), ("Waterbreathing".to_string(), 10.0)]), ("EnchNoName".to_string(), vec![("Waterbreathing".to_string(), 1.0)])]
+        );
+        let items: Vec<(String, ItemKind)> = catalog.ingredient_choices(None).into_iter().map(|c| (c.name, c.kind)).collect();
+        assert_eq!(
+            items,
+            [("Blue Mountain Flower".to_string(), ItemKind::Ingredient), ("Ebony Strips".to_string(), ItemKind::Misc), ("Iron Ingot".to_string(), ItemKind::Misc), ("leather".to_string(), ItemKind::Misc)],
+            "miscellaneous items and ingredients with a name, sorted without regard to case"
+        );
     }
 
     #[test]

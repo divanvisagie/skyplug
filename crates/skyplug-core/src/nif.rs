@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, ensure, bail};
 
 mod merge;
 pub use merge::{Merged, MergedShape, merge};
@@ -541,6 +541,30 @@ struct Geometry {
     skin_only: bool,
     /// Where an SE vertex buffer with positions is in its block, for [`replace_positions`].
     loc: Option<VertexLoc>,
+    /// Where an SE shape's own triangle list is in its block, for [`remove_triangles`].
+    tri_loc: Option<TriLoc>,
+    /// Where each skin partition's triangles are in its block, for [`remove_triangles`].
+    parts: Vec<PartLoc>,
+}
+
+/// A `BSTriShape`'s triangles in its block: where the count (16 bits) is, where the data size (32 bits) is, where the list starts.
+#[derive(Debug, Clone, Copy)]
+struct TriLoc {
+    count_at: usize,
+    size_at: usize,
+    tris_at: usize,
+    count: usize,
+}
+
+/// One skin partition's triangles in its block: where the count (16 bits) is, and where the local list (indices into the partition's
+/// vertex map) and the copy (indices into the shape's buffer) start. `local_at` is `None` for a partition made of strips or with no list.
+#[derive(Debug, Clone, Copy)]
+struct PartLoc {
+    count_at: usize,
+    count: usize,
+    strips: bool,
+    local_at: Option<usize>,
+    copy_at: usize,
 }
 
 /// An SE vertex buffer in a block: where it starts (from the block's start), the size of one vertex, how many there are and where
@@ -646,6 +670,7 @@ fn bs_tri_shape(r: &mut Reader, strings: &[String]) -> Result<Shape> {
     r.skip(16)?; // bounding sphere
     let (skin, shader, alpha) = (r.i32()?, r.i32()?, r.i32()?);
     let desc = r.u64()?;
+    let count_at = r.p;
     let ntris = r.u16()? as usize;
     let nverts = r.u16()? as usize;
     let data_size = r.u32()? as usize;
@@ -661,6 +686,7 @@ fn bs_tri_shape(r: &mut Reader, strings: &[String]) -> Result<Shape> {
         let at = r.p;
         decode_vertices(r.take(nverts * size)?, desc, nverts, &mut g)?;
         g.loc = VertexLoc::new(at, desc, nverts);
+        g.tri_loc = Some(TriLoc { count_at, size_at: count_at + 4, tris_at: r.p, count: ntris });
         for _ in 0..ntris {
             g.triangles.push([r.u16()?, r.u16()?, r.u16()?]);
         }
@@ -792,6 +818,7 @@ fn skin_partition(r: &mut Reader) -> Result<Geometry> {
     }
     r.fits(parts, 20)?;
     for _ in 0..parts {
+        let count_at = r.p + 2;
         let nv = r.u16()? as usize;
         let nt = r.u16()? as usize;
         let nb = r.u16()? as usize;
@@ -806,7 +833,9 @@ fn skin_partition(r: &mut Reader) -> Result<Geometry> {
         }
         r.fits(ns, 2)?;
         let strips: usize = (0..ns).map(|_| r.u16().map(|v| v as usize)).sum::<Result<_>>()?;
+        let mut local_at = None;
         if r.u8()? != 0 {
+            local_at = (ns == 0).then_some(r.p);
             r.skip(if ns > 0 { strips * 2 } else { nt * 6 })?; // local triangles or strips
         }
         if r.u8()? != 0 {
@@ -814,6 +843,7 @@ fn skin_partition(r: &mut Reader) -> Result<Geometry> {
         }
         r.skip(1 + 1 + 8)?; // LOD level, global vertex buffer flag, vertex desc
         r.fits(nt, 6)?;
+        g.parts.push(PartLoc { count_at, count: nt, strips: ns > 0, local_at, copy_at: r.p });
         for _ in 0..nt {
             g.triangles.push([r.u16()?, r.u16()?, r.u16()?]); // "triangles copy": indices into the shared buffer
         }
@@ -889,12 +919,15 @@ fn skin_partition_le(r: &mut Reader) -> Result<Geometry> {
 struct Node {
     av: AvObject,
     children: Vec<i32>,
+    /// Where the first child's number is in the block (after the count), for [`remove_triangles`] to detach a shape.
+    children_at: usize,
     /// For a switch node: the child that's shown.
     switch: Option<u32>,
 }
 
 fn node(r: &mut Reader, strings: &[String], switch: bool) -> Result<Node> {
     let av = av_object(r, strings)?;
+    let children_at = r.p + 4;
     let children = r.refs()?;
     r.refs()?; // effects
     let switch = if switch {
@@ -903,7 +936,7 @@ fn node(r: &mut Reader, strings: &[String], switch: bool) -> Result<Node> {
     } else {
         None
     };
-    Ok(Node { av, children, switch })
+    Ok(Node { av, children, children_at, switch })
 }
 
 enum Block {
@@ -1135,6 +1168,203 @@ pub fn replace_positions(bytes: &[u8], edits: &[(&str, &[[f32; 3]])]) -> Result<
         }
     }
     Ok(out)
+}
+
+/// Something done to the bytes of one block: `len` bytes at `at` (from the block's start) become `with`.
+struct Splice {
+    at: usize,
+    len: usize,
+    with: Vec<u8>,
+}
+
+/// Take shape block `index` out of the model by making its place in its parent's list of children empty (-1). The block stays in the file,
+/// where nothing points at it: the game never reaches it, and a merge (which keeps only what the root reaches) leaves it out.
+fn detach(blocks: &[Option<Block>], index: usize, name: &str, splices: &mut HashMap<usize, Vec<Splice>>) -> Result<()> {
+    let (parent, node, at) = blocks
+        .iter()
+        .enumerate()
+        .find_map(|(p, b)| match b {
+            Some(Block::Node(n)) => n.children.iter().position(|&c| c >= 0 && c as usize == index).map(|k| (p, n, k)),
+            _ => None,
+        })
+        .with_context(|| format!("'{name}' hangs under no node, so it can't be taken out"))?;
+    splices.entry(parent).or_default().push(Splice { at: node.children_at + 4 * at, len: 4, with: (-1i32).to_le_bytes().to_vec() });
+    Ok(())
+}
+
+/// A copy of the NIF `bytes` in which the triangles of the shapes named in `edits` are gone: for each shape, the numbers of the triangles
+/// as [`Mesh::triangles`] lists them. The vertices stay where they are (some may be left that no triangle uses), so a vertex number, a
+/// weight or an offset keeps its meaning. A shape's own triangle list (a `BSTriShape`) or its skin partitions' (each partition's local list
+/// and its copy) are cut, and the counts, the block sizes and the sizes in the header follow. A shape made of strips, an LE shape and a
+/// shape whose skin partition another shape shares are errors, and nothing is returned. A shape with all its triangles cut is taken out of the model
+/// (see `detach`).
+pub fn remove_triangles(bytes: &[u8], edits: &[(&str, &[usize])]) -> Result<Vec<u8>> {
+    let (_, blocks, starts) = parse_blocks(bytes)?;
+    let mut splices: HashMap<usize, Vec<Splice>> = HashMap::new();
+    let cut = |m: &mut HashMap<usize, Vec<Splice>>, block: usize, at: usize, len: usize, with: Vec<u8>| m.entry(block).or_default().push(Splice { at, len, with });
+    for (name, gone) in edits {
+        let (index, shape) = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| match b {
+                Some(Block::Shape(s)) if s.av.name == *name => Some((i, s)),
+                _ => None,
+            })
+            .with_context(|| format!("the file has no shape named '{name}'"))?;
+        let same = blocks.iter().filter(|b| matches!(b, Some(Block::Shape(s)) if s.av.name == *name)).count();
+        ensure!(same == 1, "{same} shapes are named '{name}': which one is meant can't be told");
+        let mut gone: Vec<usize> = gone.to_vec();
+        gone.sort_unstable();
+        gone.dedup();
+        if gone.is_empty() {
+            continue;
+        }
+        if let Some(t) = shape.own.as_ref().and_then(|g| g.tri_loc) {
+            ensure!(*gone.last().unwrap() < t.count, "'{name}' has {} triangles, not {}", t.count, gone.last().unwrap() + 1);
+            if gone.len() == t.count {
+                detach(&blocks, index, name, &mut splices)?;
+                continue;
+            }
+            let left = (t.count - gone.len()) as u16;
+            let size = u32::from_le_bytes(bytes[starts[index] + t.size_at..][..4].try_into()?) - 6 * gone.len() as u32;
+            cut(&mut splices, index, t.count_at, 2, left.to_le_bytes().to_vec());
+            cut(&mut splices, index, t.size_at, 4, size.to_le_bytes().to_vec());
+            for &k in &gone {
+                cut(&mut splices, index, t.tris_at + 6 * k, 6, vec![]);
+            }
+            continue;
+        }
+        let partition = match usize::try_from(shape.skin).ok().and_then(|i| blocks.get(i)) {
+            Some(Some(Block::SkinInstance { partition, .. })) => usize::try_from(*partition).ok(),
+            _ => None,
+        };
+        let Some((pblock, g)) = partition.and_then(|p| match blocks.get(p) {
+            Some(Some(Block::SkinPartition(g))) if !g.skin_only && !g.parts.is_empty() => Some((p, g)),
+            _ => None,
+        }) else {
+            bail!("'{name}' has no SE triangle list to cut");
+        };
+        let sharing = blocks
+            .iter()
+            .filter(|b| match b {
+                Some(Block::Shape(o)) => matches!(usize::try_from(o.skin).ok().and_then(|i| blocks.get(i)), Some(Some(Block::SkinInstance { partition, .. })) if usize::try_from(*partition).ok() == Some(pblock)),
+                _ => false,
+            })
+            .count();
+        ensure!(sharing == 1, "'{name}' shares its skin partition with {} other shapes: cutting it would cut them too", sharing - 1);
+        let total: usize = g.parts.iter().map(|p| p.count).sum();
+        ensure!(*gone.last().unwrap() < total, "'{name}' has {total} triangles, not {}", gone.last().unwrap() + 1);
+        if gone.len() == total {
+            detach(&blocks, index, name, &mut splices)?;
+            continue;
+        }
+        let mut first = 0;
+        for p in &g.parts {
+            let here: Vec<usize> = gone.iter().filter(|&&k| k >= first && k < first + p.count).map(|k| k - first).collect();
+            first += p.count;
+            if here.is_empty() {
+                continue;
+            }
+            ensure!(!p.strips, "'{name}' is made of triangle strips: not supported");
+            cut(&mut splices, pblock, p.count_at, 2, ((p.count - here.len()) as u16).to_le_bytes().to_vec());
+            for &k in &here {
+                if let Some(l) = p.local_at {
+                    cut(&mut splices, pblock, l + 6 * k, 6, vec![]);
+                }
+                cut(&mut splices, pblock, p.copy_at + 6 * k, 6, vec![]);
+            }
+        }
+    }
+    rebuild(bytes, &starts, splices)
+}
+
+/// `bytes` with the changes of `splices` (block number -> what to do) made, the block sizes in the header following.
+fn rebuild(bytes: &[u8], starts: &[usize], mut splices: HashMap<usize, Vec<Splice>>) -> Result<Vec<u8>> {
+    // The header: where the block sizes are.
+    let nl = bytes.iter().take(128).position(|&c| c == b'\n').context("no Gamebryo header line")?;
+    let mut r = Reader::new(bytes);
+    r.p = nl + 1;
+    r.skip(4 + 1 + 4)?;
+    let count = r.u32()? as usize;
+    r.skip(4)?;
+    r.short()?;
+    r.short()?;
+    r.short()?;
+    let types = r.u16()? as usize;
+    for _ in 0..types {
+        r.sized()?;
+    }
+    r.skip(count * 2)?;
+    let sizes_at = r.p;
+    ensure!(count == starts.len(), "the header and the blocks disagree");
+    let end = starts.last().map_or(0, |&s| s + u32::from_le_bytes(bytes[sizes_at + 4 * (count - 1)..][..4].try_into().unwrap()) as usize);
+    let mut out = bytes[..sizes_at].to_vec();
+    let mut body = Vec::with_capacity(bytes.len());
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        let old = u32::from_le_bytes(bytes[sizes_at + 4 * i..][..4].try_into().unwrap()) as usize;
+        let data = &bytes[starts[i]..starts[i] + old];
+        let mut list = splices.remove(&i).unwrap_or_default();
+        list.sort_by_key(|s| s.at);
+        let before = body.len();
+        let mut at = 0;
+        for s in &list {
+            ensure!(s.at >= at, "two changes overlap");
+            body.extend_from_slice(&data[at..s.at]);
+            body.extend_from_slice(&s.with);
+            at = s.at + s.len;
+        }
+        body.extend_from_slice(&data[at..]);
+        sizes.push((body.len() - before) as u32);
+    }
+    for s in &sizes {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out.extend_from_slice(&bytes[sizes_at + 4 * count..starts.first().copied().unwrap_or(sizes_at + 4 * count)]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&bytes[end..]);
+    Ok(out)
+}
+
+/// A copy of the NIF `bytes` in which the textures of the shapes named in `edits` are other files: `(shape, slot, path)` with the slot as
+/// in [`slot`] and the path as the game writes it (`textures\a\b.dds`); an empty path leaves the slot empty. The shape's texture set is
+/// changed, so a set several shapes share changes for all of them (an error). Block sizes and the header follow.
+pub fn replace_textures(bytes: &[u8], edits: &[(&str, usize, &str)]) -> Result<Vec<u8>> {
+    let (_, blocks, starts) = parse_blocks(bytes)?;
+    let mut splices: HashMap<usize, Vec<Splice>> = HashMap::new();
+    for (name, slot, path) in edits {
+        let shape = blocks.iter().find_map(|b| match b {
+            Some(Block::Shape(s)) if s.av.name == *name => Some(s),
+            _ => None,
+        });
+        let shape = shape.with_context(|| format!("the file has no shape named '{name}'"))?;
+        let set = match usize::try_from(shape.shader).ok().and_then(|i| blocks.get(i)) {
+            Some(Some(Block::Lighting { texture_set, .. })) => usize::try_from(*texture_set).ok(),
+            _ => None,
+        };
+        let set = set.filter(|&i| matches!(blocks.get(i), Some(Some(Block::TextureSet(_))))).with_context(|| format!("'{name}' has no texture set"))?;
+        let users = blocks
+            .iter()
+            .filter(|b| match b {
+                Some(Block::Shape(o)) => matches!(usize::try_from(o.shader).ok().and_then(|i| blocks.get(i)), Some(Some(Block::Lighting { texture_set, .. })) if usize::try_from(*texture_set).ok() == Some(set)),
+                _ => false,
+            })
+            .count();
+        ensure!(users == 1, "'{name}' shares its texture set with {} other shapes", users - 1);
+        // Walk the set's strings: count, then each as a length and its bytes.
+        let data = &bytes[starts[set]..];
+        let n = u32::from_le_bytes(data[..4].try_into()?) as usize;
+        ensure!(*slot < n, "'{name}' has {n} texture slots, not {}", slot + 1);
+        let mut at = 4;
+        for _ in 0..*slot {
+            at += 4 + u32::from_le_bytes(data[at..at + 4].try_into()?) as usize;
+        }
+        let old = u32::from_le_bytes(data[at..at + 4].try_into()?) as usize;
+        let mut with = (path.len() as u32).to_le_bytes().to_vec();
+        with.extend_from_slice(path.as_bytes());
+        splices.entry(set).or_default().push(Splice { at, len: 4 + old, with });
+    }
+    rebuild(bytes, &starts, splices)
 }
 
 fn assemble(blocks: &[Option<Block>], nif: &mut Nif) {
@@ -1518,6 +1748,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replacing_a_textures_path_changes_only_that_slot_and_the_sizes_follow() {
+        let strings = ["Root", "Tri"];
+        let bytes = file(
+            100,
+            &strings,
+            &[
+                ("NiNode", ni_node(0, [10.0, 0.0, 0.0], &[1], None)),
+                ("BSTriShape", bs_tri_shape_block(1, [0.0, 5.0, 0.0], -1, 2, 4, true)),
+                ("BSLightingShaderProperty", lighting(5, 0x10, 3)),
+                ("BSShaderTextureSet", texture_set(&["textures\\a\\Diffuse.dds", "textures\\a\\normal.dds"])),
+                ("NiAlphaProperty", alpha(0x1 | 0x200, 128)),
+            ],
+        );
+        let out = replace_textures(&bytes, &[("Tri", 0, "textures\\b\\a_much_longer_name.dds"), ("Tri", 1, "")]).unwrap();
+        let nif = parse(&out).unwrap();
+        assert!(nif.warnings.is_empty(), "{:?}", nif.warnings);
+        let m = &nif.meshes[0];
+        assert_eq!(m.texture(slot::DIFFUSE), Some("textures\\b\\a_much_longer_name.dds"));
+        assert_eq!(m.texture(slot::NORMAL), None);
+        assert_eq!(m.positions, parse(&bytes).unwrap().meshes[0].positions, "nothing else moved");
+        assert!(replace_textures(&bytes, &[("Nope", 0, "x")]).is_err());
+        assert!(replace_textures(&bytes, &[("Tri", 9, "x")]).is_err());
+    }
+
+    #[test]
     fn reads_a_shape_with_material_and_baked_transforms() {
         let strings = ["Root", "Tri"];
         let bytes = file(
@@ -1585,6 +1840,154 @@ pub(crate) mod tests {
         let nif = parse(&bytes).unwrap();
         assert!(nif.warnings.is_empty(), "{:?}", nif.warnings);
         assert_eq!(nif.meshes[0].specular, Some(Specular { color: [0.5, 0.25, 1.0], strength: 0.75, glossiness: 0.2 }));
+    }
+
+    fn shape_with_triangles(tris: &[[u16; 3]]) -> Vec<u8> {
+        let mut o = av(1, [0.0; 3], 1.0, 0);
+        o.extend_from_slice(&[0u8; 16]);
+        for r in [-1i32, -1, -1] {
+            o.extend_from_slice(&r.to_le_bytes());
+        }
+        o.extend_from_slice(&DESC.to_le_bytes());
+        o.extend_from_slice(&(tris.len() as u16).to_le_bytes());
+        o.extend_from_slice(&3u16.to_le_bytes());
+        let v = vertex_bytes(&TRI);
+        u32le(&mut o, v.len() as u32 + 6 * tris.len() as u32);
+        o.extend_from_slice(&v);
+        for t in tris {
+            for i in t {
+                o.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        o
+    }
+
+    #[test]
+    fn removing_triangles_cuts_the_list_and_everything_that_counts_it() {
+        let tris = [[0u16, 1, 2], [0, 2, 1], [2, 1, 0]];
+        let bytes = file(100, &["Root", "Body"], &[("NiNode", ni_node(0, [0.0; 3], &[1], None)), ("BSTriShape", shape_with_triangles(&tris))]);
+        let out = remove_triangles(&bytes, &[("Body", &[1])]).unwrap();
+        let nif = parse(&out).unwrap();
+        assert!(nif.warnings.is_empty(), "{:?}", nif.warnings);
+        assert_eq!(nif.meshes[0].triangles, [[0, 1, 2], [2, 1, 0]]);
+        assert_eq!(nif.meshes[0].positions.len(), 3, "the vertices stay");
+        assert_eq!(out.len(), bytes.len() - 6);
+        // Every triangle of a shape: the shape is taken out of the model (nothing hangs under the node any more), the rest is as it was.
+        let gone = remove_triangles(&bytes, &[("Body", &[0, 1, 2])]).unwrap();
+        // (The reader still lists it, as a root nobody lists; the game walks from the root, and a merge keeps what the root reaches.)
+        let diff: Vec<usize> = (0..bytes.len()).filter(|&k| bytes[k] != gone[k]).collect();
+        assert_eq!(diff.len(), 4, "only the node's reference to the shape changed");
+        assert_eq!(&gone[diff[0]..diff[0] + 4], &(-1i32).to_le_bytes());
+        assert_eq!(gone.len(), bytes.len());
+        assert!(remove_triangles(&bytes, &[("Body", &[3])]).is_err());
+        assert!(remove_triangles(&bytes, &[("Nope", &[0])]).is_err());
+        assert_eq!(remove_triangles(&bytes, &[("Body", &[])]).unwrap(), bytes);
+    }
+
+    #[test]
+    fn removing_triangles_of_a_skinned_shape_cuts_each_partitions_lists() {
+        let mut partition = vec![];
+        u32le(&mut partition, 1);
+        let verts = vertex_bytes(&TRI);
+        u32le(&mut partition, verts.len() as u32);
+        u32le(&mut partition, 24);
+        partition.extend_from_slice(&DESC.to_le_bytes());
+        partition.extend_from_slice(&verts);
+        for v in [3u16, 2, 0, 0, 0] {
+            partition.extend_from_slice(&v.to_le_bytes());
+        }
+        partition.extend_from_slice(&[0, 0]);
+        partition.push(1);
+        for i in [0u16, 1, 2, 2, 1, 0] {
+            partition.extend_from_slice(&i.to_le_bytes());
+        }
+        partition.push(0);
+        partition.extend_from_slice(&[0, 0]);
+        partition.extend_from_slice(&0u64.to_le_bytes());
+        for i in [0u16, 1, 2, 2, 1, 0] {
+            partition.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut instance = vec![];
+        instance.extend_from_slice(&(-1i32).to_le_bytes());
+        instance.extend_from_slice(&2i32.to_le_bytes());
+        instance.extend_from_slice(&(-1i32).to_le_bytes());
+        u32le(&mut instance, 0);
+        u32le(&mut instance, 1);
+        instance.extend_from_slice(&0x101u16.to_le_bytes());
+        instance.extend_from_slice(&32u16.to_le_bytes());
+        let bytes = file(
+            100,
+            &["Root", "Body"],
+            &[
+                ("NiNode", ni_node(0, [0.0; 3], &[3], None)),
+                ("BSDismemberSkinInstance", instance),
+                ("NiSkinPartition", partition),
+                ("BSTriShape", bs_tri_shape_block(1, [0.0; 3], 1, -1, -1, false)),
+            ],
+        );
+        assert_eq!(parse(&bytes).unwrap().meshes[0].triangles, [[0, 1, 2], [2, 1, 0]]);
+        let out = remove_triangles(&bytes, &[("Body", &[0])]).unwrap();
+        let nif = parse(&out).unwrap();
+        assert!(nif.warnings.is_empty(), "{:?}", nif.warnings);
+        assert_eq!(nif.meshes[0].triangles, [[2, 1, 0]]);
+        assert_eq!(out.len(), bytes.len() - 12, "the local list and its copy");
+        assert_eq!(nif.meshes[0].body_parts, [32]);
+    }
+
+    /// With a real install (`DATA=<Data dir>`): cut a triangle from every shape of every loose model and check, with the reader, that
+    /// the model still reads, the shape has one triangle fewer (the right one) and nothing else changed. Reads only.
+    #[test]
+    #[ignore = "needs DATA=<Data dir>"]
+    fn real_models_lose_a_triangle_and_nothing_else() {
+        let data = std::path::PathBuf::from(std::env::var("DATA").expect("DATA=<Data dir>"));
+        let mut seen = 0;
+        let mut skipped = std::collections::BTreeMap::<String, usize>::new();
+        let mut stack = vec![data];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| !x.eq_ignore_ascii_case("nif")) {
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap();
+                let Ok(before) = parse(&bytes) else { continue };
+                for (i, m) in before.meshes.iter().enumerate().filter(|(_, m)| m.triangles.len() > 2) {
+                    let k = m.triangles.len() / 2;
+                    let out = match remove_triangles(&bytes, &[(m.name.as_str(), &[k])]) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            *skipped.entry(format!("{e:#}").chars().take(60).collect()).or_default() += 1;
+                            continue;
+                        }
+                    };
+                    let after = parse(&out).unwrap_or_else(|e| panic!("{}: {} no longer reads: {e:#}", path.display(), m.name));
+                    assert!(after.warnings.len() <= before.warnings.len(), "{}: new warnings {:?}", path.display(), after.warnings);
+                    assert_eq!(after.meshes.len(), before.meshes.len());
+                    for (j, (a, b)) in after.meshes.iter().zip(&before.meshes).enumerate() {
+                        assert_eq!(a.positions, b.positions, "{}", path.display());
+                        if j == i {
+                            let mut want = b.triangles.clone();
+                            want.remove(k);
+                            if a.triangles != want {
+                                let at = a.triangles.iter().zip(&want).position(|(x, y)| x != y);
+                                panic!("{}: {}: {} triangles, cut {k}, first different at {at:?} (after {}, expected {})", path.display(), a.name, b.triangles.len(), a.triangles.len(), want.len());
+                            }
+                        } else {
+                            assert!(a.triangles == b.triangles, "{}: cutting '{}' changed '{}' too", path.display(), m.name, a.name);
+                        }
+                        assert_eq!(a.skinned, b.skinned);
+                        assert_eq!(a.body_parts, b.body_parts);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        println!("{seen} shapes cut; not cut: {skipped:?}");
+        assert!(seen > 0);
     }
 
     #[test]

@@ -450,6 +450,29 @@ impl ArmourCatalog {
         self.texture_sets.get(key).map(Vec::as_slice)
     }
 
+    /// The masks a race's face can be tinted with (makeup, warpaint, dirt), as game paths by their number, for one sex. A save's tint
+    /// layers ([`crate::paint::TintLayer`]) name them by it. From the last plugin in the load order that has the race.
+    pub fn tint_masks(&self, race: &str, female: bool) -> HashMap<u16, String> {
+        let found = self.plugins.iter().rev().filter(|p| p.has_group(b"RACE")).find_map(|p| {
+            let list = p.records(b"RACE").ok()?;
+            list.records.into_iter().find(|r| r.editor_id().is_some_and(|e| e.eq_ignore_ascii_case(race)))
+        });
+        let mut masks = HashMap::new();
+        let (mut woman, mut index) = (false, 0);
+        for s in found.iter().flat_map(|r| r.subrecords()) {
+            match &s.kind {
+                b"MNAM" => woman = false,
+                b"FNAM" => woman = true,
+                b"TINI" if s.data.len() >= 2 => index = u16::from_le_bytes([s.data[0], s.data[1]]),
+                b"TINT" if woman == female => {
+                    masks.insert(index, s.string());
+                }
+                _ => {}
+            }
+        }
+        masks
+    }
+
     /// Plugins and records that couldn't be read.
     pub fn problems(&self) -> &[String] {
         &self.problems
@@ -1102,6 +1125,22 @@ mod tests {
 
     fn id(n: u32) -> Vec<u8> {
         n.to_le_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_races_tint_masks_are_by_number_and_sex_from_the_last_plugin_that_has_it() {
+        let dir = temp_dir("tint_masks");
+        let race = |man: &str, woman: &str| {
+            let mask = |n: u16, path: &str| [sub(b"TINI", &n.to_le_bytes()), sub(b"TINT", &zstr(path))].concat();
+            let subs = [sub(b"EDID", &zstr("NordRace")), sub(b"MNAM", &[]), sub(b"FNAM", &[]), sub(b"NAM0", &[]), sub(b"MNAM", &[]), mask(2, man), sub(b"NAM0", &[]), sub(b"FNAM", &[]), mask(16, woman), mask(52, "w2.dds")];
+            plugin(FLAG_MASTER, &[], &[group(b"RACE", &[record(b"RACE", 0x13746, &subs, false)])])
+        };
+        let first = write(&dir, "Skyrim.esm", &race("m.dds", "w.dds"));
+        let second = write(&dir, "Mod.esp", &race("m.dds", "mod.dds"));
+        let catalog = ArmourCatalog::new(vec![PluginFile::open(first).unwrap(), PluginFile::open(second).unwrap()]);
+        assert_eq!(catalog.tint_masks("nordrace", true), HashMap::from([(16, "mod.dds".to_string()), (52, "w2.dds".to_string())]));
+        assert_eq!(catalog.tint_masks("NordRace", false), HashMap::from([(2, "m.dds".to_string())]));
+        assert!(catalog.tint_masks("ElfRace", true).is_empty());
     }
 
     fn arma_rec(form: u32, edid: &str, race: u32, female: Option<&str>, male: Option<&str>) -> Vec<u8> {

@@ -83,9 +83,9 @@ pub struct PoseReport {
 }
 
 /// `BSLightingShaderProperty`'s shader type for skin.
-const SHADER_SKIN_TINT: u32 = 5;
+pub const SHADER_SKIN_TINT: u32 = 5;
 /// Its shader type for a face.
-const SHADER_FACE_TINT: u32 = 4;
+pub const SHADER_FACE_TINT: u32 = 4;
 /// Its shader type for hair, brows and beards.
 const SHADER_HAIR_TINT: u32 = 6;
 
@@ -150,6 +150,32 @@ impl Texture {
         }
         o
     }
+
+    /// [`Self::sample`] at a place [`Self::change`] gives.
+    pub(crate) fn sample_at(&self, (u, v): (f32, f32)) -> [f32; 4] {
+        self.sample(u, v)
+    }
+
+    /// Change every pixel (channels 0 to 255) by where it is, as `(u, v)`, and what it was.
+    pub(crate) fn change(&mut self, to: impl Fn((f32, f32), [f32; 4]) -> [f32; 4]) {
+        for (i, px) in self.pixels.chunks_exact_mut(4).enumerate() {
+            let at = ((i % self.width) as f32 + 0.5, (i / self.width) as f32 + 0.5);
+            let new = to((at.0 / self.width as f32, at.1 / self.height as f32), [px[0], px[1], px[2], px[3]].map(f32::from));
+            px.copy_from_slice(&new.map(|c| c.clamp(0.0, 255.0).round() as u8));
+        }
+    }
+
+    /// This texture at another size.
+    fn resized(&self, width: usize, height: usize) -> Texture {
+        let mut out = Texture { width, height, pixels: vec![0; width * height * 4] };
+        out.change(|at, _| self.sample_at(at));
+        out
+    }
+}
+
+/// Skin of this colour (0 to 1) given a tone, as the game's shader has it: see [`Tint::Skin`].
+fn skin_colour(base: f32, tone: f32) -> f32 {
+    base * base + 2.0 * tone * base * (1.0 - base)
 }
 
 /// What happened to one texture a mesh names.
@@ -279,6 +305,22 @@ fn decode_texture(resolver: &AssetResolver, found: &crate::assets::Resolved, max
         })
         .map(|i| Arc::new(Texture::from(i)))
         .map_err(|e| format!("{e:#}"))
+}
+
+/// Find and decode the texture at `path`, and say what became of it, for a report on `mesh`.
+pub(crate) fn load_texture(resolver: &AssetResolver, mesh: &str, path: &str, max_texture_side: usize) -> (Option<Arc<Texture>>, TextureStatus) {
+    let (path, found) = resolve_texture(resolver, path);
+    let (texture, result) = match found {
+        None => (None, TextureResult::Missing),
+        Some(found) => match decode_texture(resolver, &found, max_texture_side) {
+            Ok(t) => {
+                let hides = found.shadowed.iter().map(|s| resolver.describe(s)).collect();
+                (Some(t), TextureResult::Found { source: resolver.describe(&found.winner), hides })
+            }
+            Err(e) => (None, TextureResult::Unreadable(e)),
+        },
+    };
+    (texture, TextureStatus { mesh: mesh.to_string(), slot: nif::slot::DIFFUSE, path, result })
 }
 
 impl Model {
@@ -421,6 +463,47 @@ impl Model {
                 _ => None,
             };
         }
+    }
+
+    /// Paint the skin of mesh `index`: its tone (a colour for each place, from [`crate::paint::face_tone`]; `None` keeps the one
+    /// [`Self::tint`] gave it) and then the overlays, the lowest first. They go into the mesh's own copy of its texture, so nothing has to
+    /// be drawn twice: an overlay is lit as the skin under it is. A mesh with no texture to paint on is left as it is.
+    pub fn paint(&mut self, index: usize, tone: Option<&Texture>, layers: &[crate::paint::Layer]) {
+        let Some(m) = self.meshes.get_mut(index) else { return };
+        let Diffuse::Texture(base) = &m.diffuse else { return };
+        let flat = match m.tint {
+            Some(Tint::Skin(c)) => Some(c),
+            _ => None,
+        };
+        if tone.is_none() && layers.is_empty() {
+            return;
+        }
+        let sizes = || std::iter::once((base.width, base.height)).chain(tone.map(|t| (t.width, t.height))).chain(layers.iter().map(|l| (l.texture.width, l.texture.height)));
+        let (width, height) = (sizes().map(|s| s.0).max().unwrap_or(1), sizes().map(|s| s.1).max().unwrap_or(1));
+        let mut skin = if (width, height) == (base.width, base.height) { Texture::clone(base) } else { base.resized(width, height) };
+        skin.change(|at, px| {
+            let tone = tone.map(|t| t.sample_at(at)).map(|t| [t[0], t[1], t[2]].map(|c| c / 255.0)).or(flat);
+            let mut out = px;
+            if let Some(tone) = tone {
+                for k in 0..3 {
+                    out[k] = skin_colour(px[k] / 255.0, tone[k]) * 255.0;
+                }
+            }
+            for l in layers {
+                let over = l.texture.sample_at(at);
+                let alpha = over[3] / 255.0 * l.alpha;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let c = l.colour.map_or(over[k], |tone| skin_colour(over[k] / 255.0, f32::from(tone[k]) / 255.0) * 255.0);
+                    out[k] += (c - out[k]) * alpha;
+                }
+            }
+            out
+        });
+        m.diffuse = Diffuse::Texture(Arc::new(skin));
+        m.tint = None;
     }
 
     /// Pose the skinned meshes on `skeleton`, as the game does: each vertex moves by the
@@ -882,6 +965,38 @@ mod tests {
         assert!(matches!(model.meshes[1].diffuse, Diffuse::Texture(_)), "and drawn with it");
         assert_eq!(*result(2), TextureResult::Missing);
         assert_eq!(model.textures[2].path, "pack\\gone.dds", "a missing one is reported as written");
+    }
+
+    #[test]
+    fn paint_covers_the_skin_in_layers_and_takes_the_tones_place() {
+        let mut skin = tri(0.0);
+        skin.shader_type = Some(SHADER_SKIN_TINT);
+        let model = || {
+            let mut m = Model::from_meshes(vec![(skin.clone(), Some(Texture::solid([128, 128, 128, 255])))]);
+            m.tint(Some(Tint::skin([255, 0, 0])), None);
+            m
+        };
+        let layer = |rgba, colour, alpha| crate::paint::Layer { texture: Arc::new(Texture::solid(rgba)), colour, alpha };
+        let first = |m: &Model| {
+            let part = &m.parts()[0];
+            let px = &part.diffuse.as_ref().unwrap().pixels;
+            ([px[0], px[1], px[2], px[3]], part.tint)
+        };
+        let mut m = model();
+        m.paint(0, None, &[]);
+        assert_eq!(first(&m), ([128, 128, 128, 255], Some(Tint::skin([255, 0, 0]))), "nothing to paint changes nothing");
+        // A clear layer leaves the skin in its tone; a half-clear one is mixed with it; one with a colour is tinted as skin is.
+        m.paint(0, None, &[layer([9, 9, 9, 0], None, 1.0)]);
+        assert_eq!(first(&m), ([192, 64, 64, 255], None));
+        let mut m = model();
+        m.paint(0, None, &[layer([0, 0, 0, 255], None, 0.5)]);
+        assert_eq!(first(&m).0, [96, 32, 32, 255]);
+        let mut m = model();
+        m.paint(0, None, &[layer([0, 0, 0, 255], None, 1.0), layer([128, 128, 128, 255], Some([0, 0, 255]), 1.0)]);
+        assert_eq!(first(&m).0, [64, 64, 192, 255], "the higher layer is on top");
+        let mut m = model();
+        m.paint(0, Some(&Texture::solid([0, 255, 0, 255])), &[]);
+        assert_eq!(first(&m).0, [64, 192, 64, 255], "a tone for each place takes the flat one's");
     }
 
     #[test]

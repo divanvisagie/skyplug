@@ -73,6 +73,9 @@ decides how to present them.
 - **`face`** — `read_face_from_file`: how a save's player looks: head parts, skin tone, hair
   colour, complexion, and the face's sliders and presets. `HairCatalog::find` and `colour` turn
   them into models and colours, and `Model::tint` puts the colours on a model.
+- **`paint`** — what is painted on the player's skin: `read_tints_from_file` for the save's makeup
+  and warpaint (`ArmourCatalog::tint_masks` has the masks), `read_overlays_from_file` for RaceMenu's
+  body paint in the `.skse` file beside it. `Model::paint` puts both on a skin mesh.
 - **`tri`** — `parse`: the shapes in FaceGen `.tri` files. `face::shapes` says which ones a
   character's sliders and presets use, and `Mesh::shift` applies them. `examples/faces.rs` checks
   this against the faces the game ships.

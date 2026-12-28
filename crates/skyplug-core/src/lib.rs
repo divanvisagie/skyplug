@@ -12,6 +12,7 @@ pub mod face;
 pub mod hair;
 pub mod nif;
 pub mod outfit;
+pub mod paint;
 pub mod plugins;
 pub mod records;
 pub mod render;

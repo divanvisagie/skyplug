@@ -76,6 +76,8 @@ decides how to present them.
 - **`paint`** — what is painted on the player's skin: `read_tints_from_file` for the save's makeup
   and warpaint (`ArmourCatalog::tint_masks` has the masks), `read_overlays_from_file` for RaceMenu's
   body paint in the `.skse` file beside it. `Model::paint` puts both on a skin mesh.
+  `save_painted_copy` saves the character with other body paint, as a new save.
+- **`paintpacks`** — the body paint designs the installed packs offer in RaceMenu, from their scripts.
 - **`tri`** — `parse`: the shapes in FaceGen `.tri` files. `face::shapes` says which ones a
   character's sliders and presets use, and `Mesh::shift` applies them. `examples/faces.rs` checks
   this against the faces the game ships.

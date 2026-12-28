@@ -6,7 +6,8 @@
 //!
 //! **Body paint** is RaceMenu's "overlays": extra copies of the skin, each with a see-through texture, on the body, hands, feet and
 //! face. RaceMenu keeps them in the `.skse` file beside the save. The layout is that of its source (`OverrideInterface.cpp` and
-//! `OverrideVariant.cpp` in `expired6978/SKSE64Plugins`).
+//! `OverrideVariant.cpp` in `expired6978/SKSE64Plugins`). [`with_overlays`] makes that file again with other body paint, and
+//! [`read_layer_counts`] says how many layers the install has. The designs to pick from are in [`crate::paintpacks`].
 
 use std::path::Path;
 
@@ -57,12 +58,49 @@ pub struct TintMask {
 }
 
 /// The part of the skin an overlay is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Area {
     Body,
     Hands,
     Feet,
     Face,
+}
+
+impl Area {
+    pub const ALL: [Area; 4] = [Area::Body, Area::Hands, Area::Feet, Area::Face];
+
+    /// RaceMenu's name for it, in the names of its nodes and the sections of its settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Area::Body => "Body",
+            Area::Hands => "Hands",
+            Area::Feet => "Feet",
+            Area::Face => "Face",
+        }
+    }
+}
+
+/// How many layers of paint RaceMenu gives each area, in the order of [`Area::ALL`], from `skee64.ini` in the install's `Data`.
+/// `None` if there is no such file, so no RaceMenu. A number the file doesn't give is RaceMenu's own default, 3.
+pub fn read_layer_counts(data_dir: &Path) -> Option<[u32; 4]> {
+    let bytes = std::fs::read(data_dir.join("SKSE/Plugins/skee64.ini")).ok()?;
+    Some(layer_counts(&String::from_utf8_lossy(&bytes)))
+}
+
+fn layer_counts(ini: &str) -> [u32; 4] {
+    let mut counts = [3; 4];
+    let mut area = None;
+    for line in ini.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            area = Area::ALL.iter().position(|a| section.eq_ignore_ascii_case(&format!("Overlays/{}", a.name())));
+        } else if let (Some(area), Some((key, value))) = (area, line.split_once('=')) {
+            if let Some(n) = value.trim().parse::<u32>().ok().filter(|_| key.trim().eq_ignore_ascii_case("iNumOverlays")) {
+                counts[area] = n.min(0x7F);
+            }
+        }
+    }
+    counts
 }
 
 /// One RaceMenu overlay in use.
@@ -230,8 +268,8 @@ impl<'a> Records<'a> {
     }
 }
 
-/// The overlays of `who` in RaceMenu's part of the file.
-fn racemenu(data: &[u8], who: u32, female: bool) -> Result<Vec<Overlay>> {
+/// RaceMenu's part of the file as records, in order.
+fn records(data: &[u8]) -> Result<Vec<Record<'_>>> {
     let mut list = Vec::new();
     let mut p = 0;
     while p < data.len() {
@@ -242,6 +280,11 @@ fn racemenu(data: &[u8], who: u32, female: bool) -> Result<Vec<Overlay>> {
         list.push(Record { kind: [kind[3], kind[2], kind[1], kind[0]], version, data: bytes });
         p = next;
     }
+    Ok(list)
+}
+
+/// RaceMenu's table of strings, which the other records name by number.
+fn string_table(list: &[Record]) -> Result<Vec<String>> {
     let mut strings = Vec::new();
     if let Some(table) = list.iter().find(|r| r.kind == *b"STTB" && r.version >= 3) {
         let (count, mut p) = read_u32(table.data, 0)?;
@@ -251,6 +294,30 @@ fn racemenu(data: &[u8], who: u32, female: bool) -> Result<Vec<Overlay>> {
             p = next;
         }
     }
+    Ok(strings)
+}
+
+/// One thing RaceMenu changes on a part, as it is in the file: `raw` is the whole record.
+struct Value {
+    key: u16,
+    index: u8,
+    raw: Vec<u8>,
+}
+
+/// What RaceMenu changes on one named part, such as `Body [Ovl0]`. The name is a number in the table of strings.
+struct Node {
+    name: u32,
+    values: Vec<Value>,
+}
+
+/// What is changed on one character: for each sex (1 is female), its parts. With it, the records it takes up in the list.
+struct Nodes {
+    sexes: Vec<(u8, Vec<Node>)>,
+    records: std::ops::Range<usize>,
+}
+
+/// The changed parts of `who`, if RaceMenu has any. Gives the records back, as the reader has to own them.
+fn nodes_of<'a>(list: Vec<Record<'a>>, who: u32) -> Result<(Vec<Record<'a>>, Option<Nodes>)> {
     let starts: Vec<usize> = (0..list.len()).filter(|i| list[*i].kind == *b"NDEN").collect();
     let mut r = Records { list, at: 0, pos: 0 };
     for at in starts {
@@ -262,22 +329,24 @@ fn racemenu(data: &[u8], who: u32, female: bool) -> Result<Vec<Overlay>> {
             continue;
         }
         ensure!(r.list[at].version >= 3, "RaceMenu's overlays were saved by an old version, which isn't read");
-        return node_overrides(&mut r, &strings, female);
+        let sexes = read_nodes(&mut r)?;
+        ensure!(r.pos == r.list[r.at].data.len(), "RaceMenu's overlays have more in them than is known");
+        let records = at..r.at + 1;
+        return Ok((r.list, Some(Nodes { sexes, records })));
     }
-    Ok(Vec::new())
+    Ok((r.list, None))
 }
 
-/// What RaceMenu changes on the named parts of one character; those named like `Body [Ovl0]` are the overlays.
-fn node_overrides(r: &mut Records, strings: &[String], female: bool) -> Result<Vec<Overlay>> {
-    let text = |id: u32| strings.get(id as usize).cloned().context("a name that isn't in RaceMenu's table");
-    let mut out = Vec::new();
+fn read_nodes(r: &mut Records) -> Result<Vec<(u8, Vec<Node>)>> {
+    let mut sexes = Vec::new();
     for _ in 0..r.u8()? {
-        let wanted = (r.u8()? == 1) == female;
+        let sex = r.u8()?;
+        let mut nodes = Vec::new();
         for _ in 0..r.u32()? {
             r.next(b"NOEN")?;
-            let node = text(r.u32()?)?;
+            let name = r.u32()?;
             r.next(b"OVST")?;
-            let (mut texture, mut colour, mut alpha) = (String::new(), None, 1.0f32);
+            let mut values = Vec::new();
             for _ in 0..r.u32()? {
                 r.next(b"OVRV")?;
                 let (key, kind) = (r.u16()?, r.u8()?);
@@ -287,36 +356,222 @@ fn node_overrides(r: &mut Records, strings: &[String], female: bool) -> Result<V
                 match kind {
                     0 => {}
                     1 => drop(r.take(8)?),
-                    2 => {
-                        let s = text(r.u32()?)?;
-                        if key == KEY_TEXTURE && index == 0 {
-                            texture = s;
-                        }
-                    }
-                    3 => {
-                        let [_, red, green, blue] = r.u32()?.to_be_bytes();
-                        if key == KEY_TINT {
-                            colour = Some([red, green, blue]);
-                        }
-                    }
-                    4 => {
-                        let v = f32::from_bits(r.u32()?);
-                        if key == KEY_ALPHA {
-                            alpha = v;
-                        }
-                    }
+                    2..=4 => drop(r.take(4)?),
                     5 => drop(r.u8()?),
                     other => bail!("RaceMenu value of an unknown kind {other}"),
                 }
+                values.push(Value { key, index, raw: r.list[r.at].data[..r.pos].to_vec() });
             }
-            let Some((area, layer)) = overlay_node(&node).filter(|_| wanted) else { continue };
-            let clear = texture.is_empty() || texture.replace('\\', "/").to_ascii_lowercase().ends_with(UNUSED);
-            if !clear && alpha > 0.0 {
-                out.push(Overlay { area, layer, texture, colour, alpha: alpha.min(1.0) });
+            nodes.push(Node { name, values });
+        }
+        sexes.push((sex, nodes));
+    }
+    Ok(sexes)
+}
+
+/// The overlay a changed part is, if it is one and it shows.
+fn overlay_of(node: &Node, strings: &[String]) -> Result<Option<Overlay>> {
+    let text = |id: u32| strings.get(id as usize).cloned().context("a name that isn't in RaceMenu's table");
+    let name = text(node.name)?;
+    let (mut texture, mut colour, mut alpha) = (String::new(), None, 1.0f32);
+    for v in &node.values {
+        let last = || Ok::<u32, anyhow::Error>(read_u32(&v.raw, v.raw.len().saturating_sub(4))?.0);
+        match (v.key, v.raw[2]) {
+            (KEY_TEXTURE, 2) if v.index == 0 => texture = text(last()?)?,
+            (KEY_TINT, 3) => {
+                let [_, red, green, blue] = last()?.to_be_bytes();
+                colour = Some([red, green, blue]);
+            }
+            (KEY_ALPHA, 4) => alpha = f32::from_bits(last()?),
+            _ => {}
+        }
+    }
+    let clear = texture.is_empty() || texture.replace('\\', "/").to_ascii_lowercase().ends_with(UNUSED);
+    Ok(overlay_node(&name).filter(|_| !clear && alpha > 0.0).map(|(area, layer)| Overlay { area, layer, texture, colour, alpha: alpha.min(1.0) }))
+}
+
+/// The overlays of `who` in RaceMenu's part of the file.
+fn racemenu(data: &[u8], who: u32, female: bool) -> Result<Vec<Overlay>> {
+    let list = records(data)?;
+    let strings = string_table(&list)?;
+    let mut out = Vec::new();
+    for (sex, nodes) in nodes_of(list, who)?.1.into_iter().flat_map(|n| n.sexes) {
+        if (sex == 1) == female {
+            for node in &nodes {
+                out.extend(overlay_of(node, &strings)?);
             }
         }
     }
     Ok(out)
+}
+
+/// The player's co-save `buf` with `overlays` as all the paint of that sex, and everything else byte for byte as it was: the other
+/// plugins' parts, other characters, the player's other sex, and what RaceMenu keeps on a layer besides its texture, colour and strength.
+/// Fails if RaceMenu has nothing in the file, as it has in every save made with it.
+pub fn with_overlays(buf: &[u8], female: bool, overlays: &[Overlay]) -> Result<Vec<u8>> {
+    ensure!(buf.starts_with(b"SKSE"), "not an SKSE co-save");
+    let (plugins, mut p) = read_u32(buf, 16)?;
+    let mut out = buf[..p].to_vec();
+    let mut found = false;
+    for _ in 0..plugins {
+        let start = p;
+        let (signature, next) = read_bytes(buf, p, 4)?;
+        let (_, next) = read_u32(buf, next)?;
+        let (len, next) = read_u32(buf, next)?;
+        let (data, next) = read_bytes(buf, next, len as usize)?;
+        p = next;
+        if signature != b"EEKS" {
+            out.extend(&buf[start..p]);
+            continue;
+        }
+        found = true;
+        let (count, data) = repaint(data, PLAYER, female, overlays)?;
+        out.extend(signature);
+        out.extend(count.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+    }
+    ensure!(found, "RaceMenu has nothing in this save: save once in the game with RaceMenu running, then paint that save");
+    out.extend(&buf[p..]);
+    // Read it back: a file that doesn't say what was asked for is never given out.
+    let mut wanted = overlays.to_vec();
+    wanted.sort_by_key(|o| (o.area, o.layer));
+    ensure!(self::overlays(&out, PLAYER, female)? == wanted, "the paint didn't read back as it was written");
+    Ok(out)
+}
+
+/// RaceMenu's part with other paint on `who`, and how many records it has.
+fn repaint(data: &[u8], who: u32, female: bool, overlays: &[Overlay]) -> Result<(u32, Vec<u8>)> {
+    let list = records(data)?;
+    let table = list.iter().position(|r| r.kind == *b"STTB").context("RaceMenu's part has no table of strings")?;
+    ensure!(list[table].version == 3, "RaceMenu's part is version {}, and only 3 is known", list[table].version);
+    let mut strings = string_table(&list)?;
+    let known = strings.len();
+    let mut id_of = |text: &str| -> u32 {
+        let at = strings.iter().position(|s| s == text).unwrap_or_else(|| {
+            strings.push(text.to_string());
+            strings.len() - 1
+        });
+        at as u32
+    };
+    let named: Vec<(u32, &Overlay)> = overlays.iter().map(|o| (id_of(&format!("{} [Ovl{}]", o.area.name(), o.layer)), o)).collect();
+    let textures: Vec<u32> = overlays.iter().map(|o| id_of(&o.texture)).collect();
+
+    let (list, nodes) = nodes_of(list, who)?;
+    if let Some(n) = &nodes {
+        ensure!(list[n.records.start].version == 3, "RaceMenu's overlays are version {}, and only 3 is known", list[n.records.start].version);
+    }
+    // Without any yet, they go where RaceMenu writes them: before the records of weapons, skins, body shapes and items.
+    let after = [*b"WPEN", *b"SKNR", *b"MRPH", *b"ITEE"];
+    let place = nodes.as_ref().map(|n| n.records.clone()).unwrap_or_else(|| {
+        let at = list.iter().position(|r| after.contains(&r.kind)).unwrap_or(list.len());
+        at..at
+    });
+    let mut sexes = nodes.map(|n| n.sexes).unwrap_or_default();
+    let sex = u8::from(female);
+    if !sexes.iter().any(|(s, _)| *s == sex) {
+        sexes.push((sex, Vec::new()));
+        sexes.sort_by_key(|(s, _)| *s);
+    }
+    let parts = &mut sexes.iter_mut().find(|(s, _)| *s == sex).context("just added")?.1;
+    // Layers that showed and no longer do. One that doesn't show is left alone.
+    let mut kept = Vec::new();
+    for node in parts.drain(..) {
+        if overlay_of(&node, &strings)?.is_none() || named.iter().any(|(name, _)| *name == node.name) {
+            kept.push(node);
+        }
+    }
+    *parts = kept;
+    for ((name, o), texture) in named.iter().zip(textures) {
+        let at = parts.iter().position(|n| n.name == *name).unwrap_or_else(|| {
+            parts.push(Node { name: *name, values: Vec::new() });
+            parts.len() - 1
+        });
+        let node = &mut parts[at];
+        if overlay_of(node, &strings)?.as_ref() == Some(*o) {
+            continue;
+        }
+        node.values.retain(|v| !(v.key == KEY_TINT || v.key == KEY_ALPHA || (v.key == KEY_TEXTURE && v.index == 0)));
+        let mut set = |key: u16, rest: &[u8]| {
+            let raw = [&key.to_le_bytes()[..], rest].concat();
+            node.values.push(Value { key, index: 0, raw });
+        };
+        if let Some([r, g, b]) = o.colour {
+            set(KEY_TINT, &[3, b, g, r, 0]);
+        }
+        set(KEY_ALPHA, &[&[4][..], &o.alpha.to_le_bytes()].concat());
+        set(KEY_TEXTURE, &[&[2, 0][..], &texture.to_le_bytes()].concat());
+        node.values.sort_by_key(|v| (v.key, v.index));
+    }
+    sexes.retain(|(_, parts)| !parts.is_empty());
+
+    let mut out = Vec::with_capacity(data.len() + 1024);
+    let mut count = 0;
+    let mut put = |kind: &[u8; 4], version: u32, data: &[u8]| {
+        out.extend(kind.iter().rev());
+        out.extend(version.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+        count += 1;
+    };
+    let copy = |put: &mut dyn FnMut(&[u8; 4], u32, &[u8]), range: std::ops::Range<usize>| -> Result<()> {
+        for i in range {
+            let r = &list[i];
+            if i == table {
+                let mut t = (strings.len() as u32).to_le_bytes().to_vec();
+                t.extend(&r.data[4..]);
+                for s in &strings[known..] {
+                    ensure!(s.is_ascii() && s.len() <= usize::from(u16::MAX), "{s}: RaceMenu can't keep this name");
+                    t.extend((s.len() as u16).to_le_bytes());
+                    t.extend(s.as_bytes());
+                }
+                put(&r.kind, r.version, &t);
+            } else {
+                put(&r.kind, r.version, r.data);
+            }
+        }
+        Ok(())
+    };
+    copy(&mut put, 0..place.start)?;
+    if !sexes.is_empty() {
+        write_nodes(&mut put, who, &sexes);
+    }
+    copy(&mut put, place.end..list.len())?;
+    Ok((count, out))
+}
+
+/// Write what is changed on `who` as RaceMenu does: each list's length, and what comes after a list, go at the end of the record before.
+fn write_nodes(put: &mut dyn FnMut(&[u8; 4], u32, &[u8]), who: u32, sexes: &[(u8, Vec<Node>)]) {
+    let mut open = (*b"NDEN", [&u64::from(who).to_le_bytes()[..], &[sexes.len() as u8]].concat());
+    let mut next = |open: &mut ([u8; 4], Vec<u8>), kind: [u8; 4], data: Vec<u8>| {
+        let done = std::mem::replace(open, (kind, data));
+        put(&done.0, 3, &done.1);
+    };
+    for (sex, nodes) in sexes {
+        open.1.push(*sex);
+        open.1.extend((nodes.len() as u32).to_le_bytes());
+        for node in nodes {
+            next(&mut open, *b"NOEN", node.name.to_le_bytes().to_vec());
+            next(&mut open, *b"OVST", (node.values.len() as u32).to_le_bytes().to_vec());
+            for v in &node.values {
+                next(&mut open, *b"OVRV", v.raw.clone());
+            }
+        }
+    }
+    put(&open.0, 3, &open.1);
+}
+
+/// Save a copy of `save` with `overlays` as the player's paint: a new save beside it, numbered as the game's next one would be (see
+/// [`crate::saves::write_copy`]). The save it is made from isn't touched. Gives the new save's path.
+pub fn save_painted_copy(save: &Path, female: bool, overlays: &[Overlay]) -> Result<std::path::PathBuf> {
+    let path = save.with_extension("skse");
+    let cosave = match std::fs::read(&path) {
+        Ok(buf) => buf,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("this save has no .skse file: save once in the game with RaceMenu running, then paint that save"),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let painted = with_overlays(&cosave, female, overlays).with_context(|| path.display().to_string())?;
+    crate::saves::write_copy(save, &painted)
 }
 
 /// The area and layer in a name like `Body [Ovl0]`. RaceMenu's overlays for magic effects (`[SOvl0]`) aren't paint.
@@ -477,6 +732,82 @@ mod tests {
         assert_eq!(overlays(&b, 0x15, true).unwrap(), []);
         assert!(overlays(b"nonsense", 0x14, true).is_err());
         assert!(overlays(&b[..b.len() - 3], 0x14, true).is_err(), "cut short is an error, not a crash");
+    }
+
+    /// A co-save with another plugin before RaceMenu's part and one after.
+    fn between_others(records: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let other = |name: &[u8; 4]| [&name[..], &[0, 0, 0, 0, 3, 0, 0, 0, 7, 8, 9]].concat();
+        let mut b = cosave(records);
+        let mine = b.split_off(20);
+        b[16] = 3;
+        [b, other(b"AAAA"), mine, other(b"ZZZZ")].concat()
+    }
+
+    fn paint(area: Area, layer: u32, texture: &str, colour: Option<[u8; 3]>, alpha: f32) -> Overlay {
+        Overlay { area, layer, texture: texture.into(), colour, alpha }
+    }
+
+    #[test]
+    fn a_character_with_no_paint_gets_some_and_taking_it_off_leaves_the_records_as_they_were() {
+        let id = |n: u32| n.to_le_bytes().to_vec();
+        let b = between_others(&[(b"STTB", strings(&["x"])), (b"AOVL", vec![1; 8]), (b"MRPH", id(5)), (b"ITEE", id(6))]);
+        let wanted = [paint(Area::Body, 0, "a\\b.dds", Some([1, 2, 3]), 0.5), paint(Area::Face, 2, "c.dds", None, 1.0)];
+        let painted = with_overlays(&b, true, &wanted).unwrap();
+        assert_eq!(overlays(&painted, PLAYER, true).unwrap(), wanted);
+        assert_eq!(overlays(&painted, PLAYER, false).unwrap(), []);
+        assert!(painted.starts_with(&b[..16]) && painted.ends_with(&b[b.len() - 15..]), "the other plugins' parts are the same");
+        let kinds = |buf: &[u8]| {
+            let at = buf.windows(4).position(|w| w == b"EEKS").unwrap();
+            let len = read_u32(buf, at + 8).unwrap().0 as usize;
+            let list = records(&buf[at + 12..at + 12 + len]).unwrap();
+            assert_eq!(read_u32(buf, at + 4).unwrap().0 as usize, list.len(), "the count of records is right");
+            list.iter().map(|r| (String::from_utf8(r.kind.to_vec()).unwrap(), r.data.to_vec())).collect::<Vec<_>>()
+        };
+        let order: Vec<String> = kinds(&painted).into_iter().map(|k| k.0).collect();
+        assert_eq!(order[..4], ["STTB", "AOVL", "NDEN", "NOEN"]);
+        assert_eq!(order[order.len() - 2..], ["MRPH", "ITEE"]);
+        let clean = with_overlays(&painted, true, &[]).unwrap();
+        assert_eq!(kinds(&clean)[1..], kinds(&b)[1..], "only the table of strings has grown");
+    }
+
+    #[test]
+    fn painting_keeps_what_it_is_not_asked_to_change() {
+        let id = |n: u32| n.to_le_bytes().to_vec();
+        let texture = |s: u32| [vec![9, 0, 2, 0], id(s)].concat();
+        let start = |who: u32, sexes: u8, sex: u8| [id(who), id(0), vec![sexes, sex], id(1)].concat();
+        let names = strings(&["Body [Ovl0]", "a.dds", "Body [Ovl1]", "Body [SOvl0]"]);
+        let glow = vec![1, 0, 4, 0, 0, 0x80, 0x3f];
+        let mut list = vec![(b"STTB", names), (b"NDEN", start(0x99, 1, 1)), (b"NOEN", id(0)), (b"OVST", id(1)), (b"OVRV", texture(1))];
+        // The player as a man, then as a woman: a layer that glows, one with no strength, and a magic one.
+        list.extend([(b"NDEN", start(PLAYER, 2, 0)), (b"NOEN", id(0)), (b"OVST", id(1)), (b"OVRV", [texture(1), vec![1], id(3)].concat())]);
+        list.extend([(b"NOEN", id(0)), (b"OVST", id(2)), (b"OVRV", glow.clone()), (b"OVRV", texture(1))]);
+        list.extend([(b"NOEN", id(2)), (b"OVST", id(2)), (b"OVRV", vec![8, 0, 4, 0, 0, 0, 0]), (b"OVRV", texture(1))]);
+        list.extend([(b"NOEN", id(3)), (b"OVST", id(1)), (b"OVRV", texture(1)), (b"MRPH", id(5))]);
+        let b = between_others(&list);
+        let now = overlays(&b, PLAYER, true).unwrap();
+        assert_eq!(now, [paint(Area::Body, 0, "a.dds", None, 1.0)]);
+        assert_eq!(with_overlays(&b, true, &now).unwrap(), b, "asking for what is there changes no byte");
+
+        let new = [paint(Area::Body, 0, "b.dds", Some([9, 8, 7]), 0.25)];
+        let painted = with_overlays(&b, true, &new).unwrap();
+        assert_eq!(overlays(&painted, PLAYER, true).unwrap(), new);
+        assert_eq!(overlays(&painted, PLAYER, false).unwrap(), now, "the other sex");
+        assert_eq!(overlays(&painted, 0x99, true).unwrap(), now, "another character");
+        assert!(painted.windows(glow.len()).any(|w| w == glow), "the layer still glows");
+        assert_eq!(with_overlays(&painted, true, &now).unwrap().len(), b.len() + "b.dds".len() + 2 + 12 + 7, "back again: a string more, and the strength is written");
+    }
+
+    #[test]
+    fn a_co_save_racemenu_is_not_in_is_refused() {
+        let mut b = cosave(&[(b"STTB", strings(&["x"]))]);
+        b[20] = b'X';
+        assert!(format!("{:#}", with_overlays(&b, true, &[]).unwrap_err()).contains("save once in the game"));
+    }
+
+    #[test]
+    fn the_layers_are_as_many_as_racemenus_settings_say() {
+        let ini = "[Overlays]\nbPlayerOnly=1\n[Overlays/Body] ; \"Body [Ovl#]\"\niNumOverlays=6 ; Default[6]\niSpellOverlays=1\n[Overlays/Face]\r\niNumOverlays = 2\r\n[Other]\niNumOverlays=9";
+        assert_eq!(layer_counts(ini), [6, 3, 3, 2]);
     }
 
     #[test]

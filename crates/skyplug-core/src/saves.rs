@@ -308,6 +308,87 @@ pub fn list_saves(dir: &Path) -> Result<SaveList> {
     Ok(list)
 }
 
+/// Save a copy of `save` beside it as a new save, with `cosave` as its `.skse` file: numbered after the character's last numbered save,
+/// as the game would, and dated now. Only the number and the date in the header differ. Never writes over a file.
+pub fn write_copy(save: &Path, cosave: &[u8]) -> Result<PathBuf> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).context("the clock is before 1970")?;
+    write_copy_at(save, cosave, now)
+}
+
+fn write_copy_at(save: &Path, cosave: &[u8], now: std::time::Duration) -> Result<PathBuf> {
+    let mut buf = std::fs::read(save).with_context(|| format!("reading {}", save.display()))?;
+    let dir = save.parent().context("the save isn't in a folder")?;
+    let stem = save.file_stem().and_then(|s| s.to_str()).context("the save's name can't be read")?;
+    // `Quicksave0_292D6E13_0_...`: the kind and number, then the character's own id.
+    let (kind, rest) = stem.split_once('_').unwrap_or(("", stem));
+    let rest = if kind.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("save") || kind.starts_with("Save") { rest } else { stem };
+    let character = rest.split('_').next().unwrap_or(rest);
+    let mut last = 0;
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading saves directory {}", dir.display()))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let number = name.strip_prefix("Save").and_then(|n| n.split_once('_')).filter(|(_, r)| r.split(['_', '.']).next() == Some(character));
+        last = last.max(number.and_then(|(n, _)| n.parse::<u32>().ok()).unwrap_or(0));
+    }
+    let number = last + 1;
+    let stamp = timestamp(now.as_secs());
+    let parts: Vec<&str> = rest.split('_').map(|p| if p.len() == 14 && p.bytes().all(|b| b.is_ascii_digit()) { stamp.as_str() } else { p }).collect();
+    let path = dir.join(format!("Save{number}_{}.ess", parts.join("_")));
+
+    set_number_and_time(&mut buf, number, now)?;
+    let skse = path.with_extension("skse");
+    write_new(&skse, cosave)?;
+    // The save last: until it is there, the game sees nothing new.
+    if let Err(e) = write_new(&path, &buf) {
+        let _ = std::fs::remove_file(&skse);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Write a file that isn't there yet; one cut short is taken away again.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = File::options().write(true).create_new(true).open(path).with_context(|| format!("creating {}", path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Change the save's number and date in its header, which the game shows in its list. Nothing sums or repeats them.
+fn set_number_and_time(buf: &mut [u8], number: u32, now: std::time::Duration) -> Result<()> {
+    /// Seconds from 1601, where FILETIME counts from, to 1970.
+    const TO_1970: u64 = 11_644_473_600;
+    let before = parse_header(buf)?;
+    let at = PREFIX_LEN + 4;
+    let mut p = read_wstring(buf, at + 4)?.1 + 4; // the name, the level
+    for _ in 0..3 {
+        p = read_wstring(buf, p)?.1; // the place, the date in the game, the race
+    }
+    p += 2 + 4 + 4; // the sex, the experience, and what the next level needs
+    ensure!(read_u32(buf, p)?.0 == before.filetime as u32, "the save's header isn't laid out as expected");
+    buf[at..at + 4].copy_from_slice(&number.to_le_bytes());
+    let filetime = (now.as_secs() + TO_1970) * 10_000_000 + u64::from(now.subsec_nanos() / 100);
+    buf[p..p + 8].copy_from_slice(&[(filetime as u32).to_le_bytes(), ((filetime >> 32) as u32).to_le_bytes()].concat());
+    Ok(())
+}
+
+/// `YYYYMMDDHHMMSS` in UTC, as in the names of saves.
+fn timestamp(unix: u64) -> String {
+    let (days, secs) = (unix / 86_400, unix % 86_400);
+    // Days to a date, counting years from March so a leap day is the last (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}{:02}{:02}{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
 /// Extract the `YYYYMMDDHHMMSS` timestamp Skyrim embeds in save filenames
 /// (e.g. `Save1_..._20260913135623_1_1.ess`) and format it as
 /// `YYYY-MM-DD HH:MM:SS`. Returns `None` if the filename doesn't have one.
@@ -470,6 +551,38 @@ mod tests {
         let header_len = PREFIX_LEN + read_prefix(&buf).unwrap() as usize;
         let header = parse_header(&buf[..header_len]).unwrap();
         assert_eq!(header.player_location, "Whiterun");
+    }
+
+    #[test]
+    fn a_copy_is_the_characters_next_save_and_only_its_number_and_date_differ() {
+        let dir = crate::bsa::tests::temp_dir("save_copy");
+        let buf = sample_save(&["Skyrim.esm"]);
+        let from = dir.join("Quicksave0_AB12_0_4C79_Tamriel_010051_20261228200346_29_1.ess");
+        std::fs::write(&from, &buf).unwrap();
+        // The character's fifth, another character's ninth, and an autosave.
+        for name in ["Save5_AB12_0_4C79_Inn_000001_20261201000000_1_1.ess", "Save9_FF00_0_4C79_Inn_000001_20261201000000_1_1.ess", "Autosave7_AB12_0_4C79_Inn_000001_20261201000000_1_1.ess"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let now = std::time::Duration::new(1_798_491_601, 500_000_000);
+        let to = write_copy_at(&from, b"SKSE", now).unwrap();
+        assert_eq!(to.file_name().unwrap(), "Save6_AB12_0_4C79_Tamriel_010051_20261228210001_29_1.ess");
+        assert_eq!(std::fs::read(to.with_extension("skse")).unwrap(), b"SKSE");
+        assert_eq!(std::fs::read(&from).unwrap(), buf, "the save it is made from is as it was");
+        let copy = std::fs::read(&to).unwrap();
+        let header = parse_header(&copy).unwrap();
+        assert_eq!((header.save_number, header.filetime), (6, (1_798_491_601 + 11_644_473_600) * 10_000_000 + 5_000_000));
+        let differ: Vec<usize> = (0..buf.len()).filter(|i| copy[*i] != buf[*i]).collect();
+        assert!(copy.len() == buf.len() && differ.len() <= 12, "{differ:?}");
+        let next = write_copy_at(&from, b"SKSE", now).unwrap();
+        assert!(next.file_name().unwrap().to_str().unwrap().starts_with("Save7_"), "never over a file that is there");
+    }
+
+    #[test]
+    fn a_time_is_written_as_in_the_names_of_saves() {
+        assert_eq!(timestamp(0), "19700101000000");
+        assert_eq!(timestamp(951_782_399), "20000228235959");
+        assert_eq!(timestamp(951_782_400), "20000229000000");
+        assert_eq!(timestamp(1_798_491_600), "20261228210000");
     }
 
     #[test]

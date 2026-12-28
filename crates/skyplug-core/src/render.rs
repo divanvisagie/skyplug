@@ -156,13 +156,25 @@ impl Texture {
         self.sample(u, v)
     }
 
-    /// Change every pixel (channels 0 to 255) by where it is, as `(u, v)`, and what it was.
-    pub(crate) fn change(&mut self, to: impl Fn((f32, f32), [f32; 4]) -> [f32; 4]) {
-        for (i, px) in self.pixels.chunks_exact_mut(4).enumerate() {
-            let at = ((i % self.width) as f32 + 0.5, (i / self.width) as f32 + 0.5);
-            let new = to((at.0 / self.width as f32, at.1 / self.height as f32), [px[0], px[1], px[2], px[3]].map(f32::from));
-            px.copy_from_slice(&new.map(|c| c.clamp(0.0, 255.0).round() as u8));
-        }
+    /// Change every pixel (channels 0 to 255) by where it is, as `(u, v)`, and what it was. The rows are shared out between threads.
+    pub(crate) fn change(&mut self, to: impl Fn((f32, f32), [f32; 4]) -> [f32; 4] + Sync) {
+        let (width, height) = (self.width.max(1), self.height);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let rows = height.div_ceil(threads).max(1);
+        let to = &to;
+        std::thread::scope(|scope| {
+            for (band, pixels) in self.pixels.chunks_mut(rows * width * 4).enumerate() {
+                let mut work = move || {
+                    for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+                        let at = ((i % width) as f32 + 0.5, (band * rows + i / width) as f32 + 0.5);
+                        let new = to((at.0 / width as f32, at.1 / height as f32), [px[0], px[1], px[2], px[3]].map(f32::from));
+                        px.copy_from_slice(&new.map(|c| c.clamp(0.0, 255.0).round() as u8));
+                    }
+                };
+                // A small texture isn't worth the threads.
+                if width * height < 128 * 128 { work() } else { drop(scope.spawn(work)) }
+            }
+        });
     }
 
     /// This texture at another size.
@@ -504,6 +516,14 @@ impl Model {
         });
         m.diffuse = Diffuse::Texture(Arc::new(skin));
         m.tint = None;
+    }
+
+    /// Give mesh `index` a texture [`Self::paint`] made before of the same skin and paint, instead of working it out again.
+    pub fn set_painted(&mut self, index: usize, painted: Arc<Texture>) {
+        if let Some(m) = self.meshes.get_mut(index) {
+            m.diffuse = Diffuse::Texture(painted);
+            m.tint = None;
+        }
     }
 
     /// Pose the skinned meshes on `skeleton`, as the game does: each vertex moves by the

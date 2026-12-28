@@ -138,6 +138,9 @@ pub struct Mesh {
     pub double_sided: bool,
     /// The file marks the shape hidden; consumers usually skip these.
     pub hidden: bool,
+    /// The shape has no shader at all, so there is nothing to draw it with. The collision shapes HDT-SMP physics uses in an armour are
+    /// made like this: they move with the character, unseen. A shape whose shader this reader doesn't know is not one of them.
+    pub no_shader: bool,
     /// The shape is skinned to a skeleton. Its vertices are in the pose they're
     /// stored in; no bone weights are applied. Node transforms are baked in either way.
     pub skinned: bool,
@@ -1547,6 +1550,7 @@ fn build_mesh<'a>(
         colors: if geometry.colors.len() == n { geometry.colors } else { vec![] },
         triangles: geometry.triangles,
         hidden: s.av.flags & 1 != 0,
+        no_shader: s.shader < 0,
         skinned,
         body_parts,
         ..Mesh::default()
@@ -1822,7 +1826,7 @@ pub(crate) mod tests {
         assert_eq!(m.texture(slot::NORMAL), Some("textures\\a\\normal.dds"));
         assert_eq!(m.texture(slot::SPECULAR), None);
         assert_eq!(m.shader_type, Some(5));
-        assert!(m.double_sided && !m.skinned && !m.hidden);
+        assert!(m.double_sided && !m.skinned && !m.hidden && !m.no_shader);
         assert_eq!(m.alpha, Some(Alpha { blend: true, test: true, threshold: 128 }));
         assert_eq!(m.specular, None, "no specular flag, no shine");
         assert_eq!(nif.bounds(), Some(([10.0, 5.0, 0.0], [11.0, 6.0, 0.0])));
@@ -2383,7 +2387,7 @@ pub(crate) mod tests {
         assert_eq!(m.positions[1], [2.0, 0.0, 0.0], "scale is baked in (stream {stream})");
         assert_eq!(m.triangles, [[0, 2, 1]]);
         assert_eq!(m.uvs.len(), 3);
-        assert!(m.hidden);
+        assert!(m.hidden && m.no_shader);
         }
     }
 

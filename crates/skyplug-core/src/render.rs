@@ -591,14 +591,14 @@ impl Model {
             .collect()
     }
 
-    /// Number of meshes that will be drawn.
+    /// Number of meshes, with those that aren't drawn ([`Mesh::no_shader`]).
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
     }
 
-    /// Smallest box holding every vertex, or `None` if there are none.
+    /// Smallest box holding every vertex of the meshes that are drawn, or `None` if there are none.
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
-        let mut it = self.meshes.iter().flat_map(|m| m.mesh.positions.iter());
+        let mut it = self.meshes.iter().filter(|m| !m.mesh.no_shader).flat_map(|m| m.mesh.positions.iter());
         let first = *it.next()?;
         Some(it.fold((first, first), |(mut lo, mut hi), p| {
             for k in 0..3 {
@@ -759,6 +759,9 @@ pub fn render(model: &Model, camera: &Camera, opts: &Options) -> Rgba {
 }
 
 fn draw(f: &mut Frame, view: &View, m: &ModelMesh, write_depth: bool, garment_bias: f32) {
+    if m.mesh.no_shader {
+        return;
+    }
     let bias = if m.underlay { -garment_bias } else { 0.0 };
     let mesh = &m.mesh;
     let pos = &mesh.positions;
@@ -911,6 +914,20 @@ mod tests {
     /// Colour with the lighting factor divided out is awkward; compare the dominant channel instead.
     fn is_reddish(p: [u8; 4]) -> bool {
         p[0] > 100 && p[1] < 40 && p[2] < 40
+    }
+
+    #[test]
+    fn a_mesh_with_no_shader_is_kept_but_not_drawn() {
+        let mut collision = tri(0.0);
+        collision.no_shader = true;
+        collision.positions.iter_mut().for_each(|p| p[0] += 500.0);
+        let seen = Model::from_meshes(vec![(tri(0.0), Some(Texture::solid([255, 0, 0, 255])))]);
+        let both = Model::from_meshes(vec![(tri(0.0), Some(Texture::solid([255, 0, 0, 255]))), (collision.clone(), None)]);
+        assert_eq!(both.mesh_count(), 2, "it is there to be moved with the rest");
+        assert_eq!(both.bounds(), seen.bounds(), "and the picture isn't framed for it");
+        let options = Options::default();
+        assert_eq!(render(&both, &Camera::default(), &options).pixels, render(&seen, &Camera::default(), &options).pixels);
+        assert_eq!(Model::from_meshes(vec![(collision, None)]).bounds(), None);
     }
 
     #[test]

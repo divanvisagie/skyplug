@@ -17,12 +17,13 @@ fn main() -> anyhow::Result<()> {
     println!("{path}: {} meshes", nif.meshes.len());
     for m in &nif.meshes {
         println!(
-            "  '{}': {} verts, {} tris{}{}{}{}{}",
+            "  '{}': {} verts, {} tris{}{}{}{}{}{}",
             m.name,
             m.positions.len(),
             m.triangles.len(),
             if m.skinned { ", skinned" } else { "" },
             if m.hidden { ", hidden" } else { "" },
+            if m.no_shader { ", no shader" } else { "" },
             if m.double_sided { ", double-sided" } else { "" },
             m.alpha.map(|a| format!(", alpha(blend {}, test {}@{})", a.blend, a.test, a.threshold)).unwrap_or_default(),
             m.shader_type.map(|t| format!(", shader {t}")).unwrap_or_default(),

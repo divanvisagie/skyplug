@@ -445,6 +445,11 @@ impl ArmourCatalog {
         self.language = language.to_ascii_lowercase();
     }
 
+    /// The texture set (`TXST`) with this key, as game paths by NIF texture slot; "" where it has none.
+    pub fn texture_set(&self, key: &FormKey) -> Option<&[String]> {
+        self.texture_sets.get(key).map(Vec::as_slice)
+    }
+
     /// Plugins and records that couldn't be read.
     pub fn problems(&self) -> &[String] {
         &self.problems

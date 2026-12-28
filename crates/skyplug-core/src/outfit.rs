@@ -57,21 +57,21 @@ pub fn outfit(buf: &[u8]) -> Result<Outfit> {
 }
 
 /// The save's own numbering of plugins and records, which its change forms are written in.
-struct Forms {
+pub(crate) struct Forms {
     plugins: Vec<String>,
     lights: Vec<String>,
     ids: Vec<u32>,
 }
 
 impl Forms {
-    fn names(&self) -> Names<'_> {
+    pub(crate) fn names(&self) -> Names<'_> {
         Names { plugins: &self.plugins, lights: &self.lights, ids: &self.ids }
     }
 }
 
 /// The change form of one record in a save (its flags and its data, decompressed): the first of `kind` (the low six bits of the
 /// type byte: 1 is an `ACHR`, 9 an `NPC_`) whose record is `form_id`, as the full FormID in the save's load order.
-fn find_change_form(buf: &[u8], kind_want: u8, form_want: u32) -> Result<(Forms, Option<(u32, Vec<u8>)>)> {
+pub(crate) fn find_change_form(buf: &[u8], kind_want: u8, form_want: u32) -> Result<(Forms, Option<(u32, Vec<u8>)>)> {
     let opened = open(buf)?;
     ensure!(opened.header.is_se, "only Special Edition saves can be read");
     let body: &[u8] = &opened.body;
@@ -159,21 +159,21 @@ fn names(body: &[u8], pos: &mut usize, count: usize) -> Result<Vec<String>> {
 }
 
 /// A 3-byte `RefID`: two bits of kind, then 22 bits.
-fn ref_id(b: &[u8]) -> u32 {
+pub(crate) fn ref_id(b: &[u8]) -> u32 {
     (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2])
 }
 
 /// Turns the save's own numbering into plugins and records.
-struct Names<'a> {
-    plugins: &'a [String],
-    lights: &'a [String],
+pub(crate) struct Names<'a> {
+    pub(crate) plugins: &'a [String],
+    pub(crate) lights: &'a [String],
     /// The save's form ID array, which a `RefID` of kind 0 indexes (from 1).
-    ids: &'a [u32],
+    pub(crate) ids: &'a [u32],
 }
 
 impl Names<'_> {
     /// The full FormID a `RefID` stands for; `None` for a kind that isn't known.
-    fn form_id(&self, r: u32) -> Option<u32> {
+    pub(crate) fn form_id(&self, r: u32) -> Option<u32> {
         let value = r & 0x003F_FFFF;
         match r >> 22 {
             0 => (value as usize).checked_sub(1).and_then(|i| self.ids.get(i)).copied().or(Some(0)),
@@ -184,7 +184,7 @@ impl Names<'_> {
     }
 
     /// The plugin and record a FormID in the save's load order names; `None` for one made in game.
-    fn key(&self, form_id: u32) -> Option<FormKey> {
+    pub(crate) fn key(&self, form_id: u32) -> Option<FormKey> {
         let index = form_id >> 24;
         if index == LIGHT {
             let plugin = self.lights.get(((form_id >> 12) & 0xFFF) as usize)?;
@@ -225,7 +225,7 @@ struct Item {
 }
 
 /// A variable-size value: the low two bits of the first byte say how many bytes it takes.
-fn vsval(b: &[u8], p: usize) -> Option<(usize, usize)> {
+pub(crate) fn vsval(b: &[u8], p: usize) -> Option<(usize, usize)> {
     let first = *b.get(p)?;
     match first & 3 {
         0 => Some((usize::from(first >> 2), p + 1)),
@@ -238,7 +238,7 @@ fn vsval(b: &[u8], p: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn skip(b: &[u8], p: usize, n: usize) -> Option<usize> {
+pub(crate) fn skip(b: &[u8], p: usize, n: usize) -> Option<usize> {
     let end = p.checked_add(n)?;
     (end <= b.len()).then_some(end)
 }

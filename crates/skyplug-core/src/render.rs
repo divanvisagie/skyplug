@@ -84,6 +84,32 @@ pub struct PoseReport {
 
 /// `BSLightingShaderProperty`'s shader type for skin.
 const SHADER_SKIN_TINT: u32 = 5;
+/// Its shader type for a face.
+const SHADER_FACE_TINT: u32 = 4;
+/// Its shader type for hair, brows and beards.
+const SHADER_HAIR_TINT: u32 = 6;
+
+/// How a character's own colour changes a mesh's diffuse map. The colours are in the game's (gamma) space, and so
+/// is the sum: a renderer that works in linear light has to go there and back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tint {
+    /// Skin of this tone, 0 to 1: `base² + 2 tone base (1 - base)`.
+    Skin([f32; 3]),
+    /// Hair of this colour, times 2 (1 leaves the map as it is), by the green of the vertex colour: `base * mix(1, colour, green)`.
+    Hair([f32; 3]),
+}
+
+impl Tint {
+    /// The tint of a skin tone as a save or a record has it.
+    pub fn skin(rgb: [u8; 3]) -> Self {
+        Tint::Skin(rgb.map(|c| f32::from(c) / 255.0))
+    }
+
+    /// The tint of a hair colour (`CLFM`). The game's own face models have the record's colour divided by 127.5.
+    pub fn hair(rgb: [u8; 3]) -> Self {
+        Tint::Hair(rgb.map(|c| f32::from(c) / 127.5))
+    }
+}
 
 /// A decoded texture, RGBA8.
 #[derive(Debug, Clone)]
@@ -165,6 +191,7 @@ struct ModelMesh {
     normal_map: Option<Arc<Texture>>,
     /// Drawn behind anything else that's about as deep (see [`Options::garment_bias`]).
     underlay: bool,
+    tint: Option<Tint>,
 }
 
 /// Decoded textures kept between model loads ([`Model::load_cached`]), by the path they were found at. Failures
@@ -199,6 +226,8 @@ pub struct Part<'a> {
     pub normal_map: Option<Arc<Texture>>,
     /// Bare skin bundled in an armour, or the installed body: drawn behind the clothes.
     pub underlay: bool,
+    /// The character's colour on this mesh ([`Model::tint`]).
+    pub tint: Option<Tint>,
 }
 
 /// Meshes with their textures loaded, ready to render.
@@ -334,7 +363,7 @@ impl Model {
             // Shapes with the skin-tint shader are bare skin: a body, hands or feet bundled in an
             // armour file. Treat them as the body underlay so clothes drawn over them show.
             let underlay = mesh.shader_type == Some(SHADER_SKIN_TINT);
-            model.meshes.push(ModelMesh { mesh: mesh.clone(), diffuse, normal_map, underlay });
+            model.meshes.push(ModelMesh { mesh: mesh.clone(), diffuse, normal_map, underlay, tint: None });
         }
         model
     }
@@ -359,7 +388,7 @@ impl Model {
     pub fn from_meshes(meshes: Vec<(Mesh, Option<Texture>)>) -> Model {
         let meshes = meshes
             .into_iter()
-            .map(|(mesh, t)| ModelMesh { mesh, diffuse: t.map_or(Diffuse::None, |t| Diffuse::Texture(Arc::new(t))), normal_map: None, underlay: false })
+            .map(|(mesh, t)| ModelMesh { mesh, diffuse: t.map_or(Diffuse::None, |t| Diffuse::Texture(Arc::new(t))), normal_map: None, underlay: false, tint: None })
             .collect();
         Model { meshes, ..Model::default() }
     }
@@ -380,6 +409,18 @@ impl Model {
             m.underlay = true;
         }
         self.merge(other);
+    }
+
+    /// Colour the meshes as a character's: skin and faces with the `skin` tone, hair and brows with the `hair` colour,
+    /// by each mesh's shader type. The CPU renderer ([`render`]) doesn't draw it.
+    pub fn tint(&mut self, skin: Option<Tint>, hair: Option<Tint>) {
+        for m in &mut self.meshes {
+            m.tint = match m.mesh.shader_type {
+                Some(SHADER_SKIN_TINT | SHADER_FACE_TINT) => skin,
+                Some(SHADER_HAIR_TINT) => hair,
+                _ => None,
+            };
+        }
     }
 
     /// Pose the skinned meshes on `skeleton`, as the game does: each vertex moves by the
@@ -442,6 +483,7 @@ impl Model {
                 diffuse_broken: matches!(m.diffuse, Diffuse::Broken),
                 normal_map: m.normal_map.clone(),
                 underlay: m.underlay,
+                tint: m.tint,
             })
             .collect()
     }

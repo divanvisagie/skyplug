@@ -79,6 +79,8 @@ pub struct Hair {
     pub model: String,
     /// The texture set (`TNAM`) that overrides the model's own textures, if it has one.
     pub texture_set: Option<FormKey>,
+    /// Other head parts drawn along with this one (`HNAM`), like a hair's hairline.
+    pub extras: Vec<FormKey>,
 }
 
 impl Hair {
@@ -106,6 +108,10 @@ struct Source {
 pub struct HairCatalog {
     /// Winning entries, in the order records were first seen (load order).
     hairs: Vec<Hair>,
+    /// Where each entry is in `hairs`.
+    index: HashMap<FormKey, usize>,
+    /// The colours (`CLFM`) characters' hair can have, as red, green and blue.
+    colours: HashMap<FormKey, [u8; 3]>,
     sources: HashMap<FormKey, Source>,
     /// Plugins in load order, by lower-case name, for ordering the patch's masters.
     order: Vec<String>,
@@ -118,10 +124,24 @@ impl HairCatalog {
         let mut index: HashMap<FormKey, usize> = HashMap::new();
         let mut hairs: Vec<Hair> = Vec::new();
         let mut sources = HashMap::new();
+        let mut colours = HashMap::new();
         let mut order = Vec::new();
         let mut problems = Vec::new();
         for plugin in plugins.iter().filter(|p| !p.name.eq_ignore_ascii_case(PATCH_NAME)) {
             order.push(plugin.name.to_ascii_lowercase());
+            if plugin.has_group(b"CLFM") {
+                match plugin.records(b"CLFM") {
+                    Ok(list) => {
+                        for r in &list.records {
+                            let (owner, id) = plugin.resolve(r.form_id);
+                            if let Some(&[red, green, blue, ..]) = r.subrecords().find(|s| s.is(b"CNAM")).map(|s| s.data) {
+                                colours.insert(FormKey { plugin: owner, id }, [red, green, blue]);
+                            }
+                        }
+                    }
+                    Err(e) => problems.push(format!("{}: {e:#}", plugin.name)),
+                }
+            }
             if !plugin.has_group(b"HDPT") {
                 continue;
             }
@@ -147,7 +167,7 @@ impl HairCatalog {
                 sources.insert(key, Source { record: r, masters: plugin.masters.clone(), plugin: plugin.name.clone() });
             }
         }
-        HairCatalog { hairs, sources, order, problems }
+        HairCatalog { hairs, index, colours, sources, order, problems }
     }
 
     /// Open the plugins named in `load_order` (lowest first) from `data_dir`; names with no file,
@@ -190,6 +210,16 @@ impl HairCatalog {
     /// Every head part the load order has, as it ends up.
     pub fn all(&self) -> &[Hair] {
         &self.hairs
+    }
+
+    /// The head part with this key, as the load order ends up with it.
+    pub fn find(&self, key: &FormKey) -> Option<&Hair> {
+        self.index.get(key).map(|&i| &self.hairs[i])
+    }
+
+    /// The colour record with this key, as red, green and blue.
+    pub fn colour(&self, key: &FormKey) -> Option<[u8; 3]> {
+        self.colours.get(key).copied()
     }
 
     /// The hairs and facial hairs a player could pick, in load order of their first plugin.
@@ -295,6 +325,7 @@ fn read_hair(plugin: &PluginFile, r: &Record, key: FormKey) -> Hair {
         extra_part: false,
         model: String::new(),
         texture_set: None,
+        extras: Vec::new(),
     };
     for s in r.subrecords() {
         match &s.kind {
@@ -307,6 +338,10 @@ fn read_hair(plugin: &PluginFile, r: &Record, key: FormKey) -> Hair {
                     FormKey { plugin, id }
                 })
             }
+            b"HNAM" => h.extras.extend(s.u32().filter(|f| *f != 0).map(|f| {
+                let (plugin, id) = plugin.resolve(f);
+                FormKey { plugin, id }
+            })),
             b"DATA" => {
                 let f = s.data.first().copied().unwrap_or(0);
                 (h.playable, h.male, h.female, h.extra_part) = (f & PLAYABLE != 0, f & MALE != 0, f & FEMALE != 0, f & EXTRA_PART != 0);

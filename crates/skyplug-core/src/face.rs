@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 
 use crate::armour::FormKey;
 use crate::outfit::{Names, find_change_form, ref_id, skip, vsval};
+use crate::saves::open;
 
 /// The player's base record.
 const PLAYER_BASE: u32 = 0x7;
@@ -21,6 +22,34 @@ const NPC: u8 = 9;
 const CHANGE_FACE: u32 = 0x800;
 const SLIDERS: usize = 19;
 const PRESETS: usize = 4;
+/// What each slider pulls the face to: the shape for a positive value and the one for a negative. The last slider (a vampire's
+/// face) goes by the race instead. Measured on the game's own finished faces, which have their sliders baked in.
+const SLIDER_SHAPES: [(&str, &str); 18] = [
+    ("NoseLong", "NoseShort"),
+    ("NoseUp", "NoseDown"),
+    ("JawDown", "JawUp"),
+    ("JawWide", "JawNarrow"),
+    ("JawForward", "JawBack"),
+    ("CheeksUp", "CheeksDown"),
+    ("CheeksOut", "CheeksIn"),
+    ("EyesMoveUp", "EyesMoveDown"),
+    ("EyesMoveOut", "EyesMoveIn"),
+    ("BrowUp", "BrowDown"),
+    ("BrowOut", "BrowIn"),
+    ("BrowForward", "BrowBack"),
+    ("LipMoveUp", "LipMoveDown"),
+    ("LipMoveOut", "LipMoveIn"),
+    ("ChinWide", "ChinThin"),
+    ("ChinMoveDown", "ChinMoveUp"),
+    ("Underbite", "Overbite"),
+    ("EyesForward", "EyesBack"),
+];
+/// The families of preset shapes and which preset picks from each; the second preset isn't used.
+const PRESET_SHAPES: [(usize, &str); 3] = [(0, "NoseType"), (2, "EyesType"), (3, "LipType")];
+/// A slider that isn't set holds the largest number there is.
+const UNSET: f32 = 1000.0;
+/// The shape a light body's head takes, by how light it is, so its neck meets the body's.
+pub const THIN_SHAPE: &str = "SkinnyMorph";
 const MAX_PARTS: usize = 64;
 /// How many bytes may follow the block: the sex, and what a mod may have changed after it (outfits).
 const MAX_AFTER: usize = 16;
@@ -28,6 +57,8 @@ const MAX_AFTER: usize = 16;
 /// How a character looks, as the save has it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Face {
+    /// The editor ID of the race, like `BretonRace`.
+    pub race: String,
     /// The hair colour, a `CLFM` record.
     pub hair_colour: Option<FormKey>,
     /// Red, green and blue of the skin.
@@ -42,6 +73,23 @@ pub struct Face {
     pub presets: Vec<i32>,
 }
 
+/// The name of a race's shape in a head part's race file. A vampire's race has none: it looks like the race it was.
+pub fn race_shape(race: &str) -> &str {
+    race.strip_suffix("Vampire").unwrap_or(race)
+}
+
+/// The shapes that sliders and presets (an `NPC_` record's `NAM9` and `NAMA`, or a [`Face`]'s) pull a face of this race into, with
+/// how strongly, for a head part's slider file. A vampire's face has a shape of its own on top.
+pub fn shapes(race: &str, sliders: &[f32], presets: &[i32]) -> Vec<(String, f32)> {
+    let set = sliders.iter().zip(SLIDER_SHAPES).filter(|(v, _)| **v != 0.0 && v.abs() < UNSET);
+    let mut out: Vec<(String, f32)> = set.map(|(v, (up, down))| (if *v > 0.0 { up } else { down }.to_string(), v.abs())).collect();
+    out.extend(PRESET_SHAPES.iter().filter_map(|(i, family)| presets.get(*i).filter(|n| **n > 0).map(|n| (format!("{family}{n}"), 1.0))));
+    if race.ends_with("Vampire") {
+        out.push(("VampireMorph".into(), 1.0));
+    }
+    out
+}
+
 /// Read a save file and say how the player looks; `None` if the save doesn't say (the character was never made).
 pub fn read_face_from_file(path: &Path) -> Result<Option<Face>> {
     let buf = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -52,7 +100,8 @@ pub fn read_face_from_file(path: &Path) -> Result<Option<Face>> {
 pub fn face(buf: &[u8]) -> Result<Option<Face>> {
     let (forms, found) = find_change_form(buf, NPC, PLAYER_BASE)?;
     let Some((_, data)) = found.filter(|(flags, _)| flags & CHANGE_FACE != 0) else { return Ok(None) };
-    find_block(&data, &forms.names()).map(Some).context("couldn't find the player's face in the save")
+    let race = open(buf)?.header.player_race_editor_id;
+    find_block(&data, &forms.names()).map(|face| Some(Face { race, ..face })).context("couldn't find the player's face in the save")
 }
 
 /// The block nearest the end that parses and leaves next to nothing after it.
@@ -94,6 +143,7 @@ fn block(b: &[u8], start: usize, names: &Names) -> Option<(Face, usize)> {
     let (sliders, p) = numbers(p + 1, SLIDERS)?;
     let (presets, end) = numbers(p, PRESETS)?;
     let face = Face {
+        race: String::new(),
         hair_colour,
         skin_tone: [tone[0], tone[1], tone[2]],
         skin_texture,
@@ -141,6 +191,17 @@ mod tests {
         assert_eq!(face.parts, [0x05_1621, 0x05_150F, 0x0E_C1B2, 0x05_10B2, 0x04_0225, 0x0E_4DA1].map(key));
         assert_eq!((face.sliders.len(), face.sliders[3]), (19, 0.3));
         assert_eq!(face.presets, [16, -1, 16, 12]);
+    }
+
+    #[test]
+    fn sliders_pull_one_way_or_the_other_and_presets_pick_a_shape() {
+        let mut sliders = vec![0.0; 19];
+        (sliders[0], sliders[2], sliders[16], sliders[17], sliders[18]) = (0.6, -0.5, 0.4, f32::MAX, f32::MAX);
+        let shapes = shapes("BretonRace", &sliders, &[16, -1, 0, 12]);
+        let shapes: Vec<_> = shapes.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert_eq!(shapes, [("NoseLong", 0.6), ("JawUp", 0.5), ("Underbite", 0.4), ("NoseType16", 1.0), ("LipType12", 1.0)]);
+        assert_eq!(super::shapes("BretonRaceVampire", &[], &[]), [("VampireMorph".to_string(), 1.0)]);
+        assert_eq!(race_shape("BretonRaceVampire"), "BretonRace");
     }
 
     #[test]

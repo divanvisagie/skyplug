@@ -216,6 +216,28 @@ impl Skeleton {
 }
 
 impl Mesh {
+    /// Move each vertex by `moves`, in the shape's own space (before any transform), as a face's shapes do
+    /// ([`crate::tri`]). `false`, and nothing moves, if there isn't one for each vertex. Normals stay as they are.
+    pub fn shift(&mut self, moves: &[[f32; 3]]) -> bool {
+        if moves.len() != self.positions.len() {
+            return false;
+        }
+        let world = self.world.unwrap_or(Transform::IDENT);
+        let origin = world.point([0.0; 3]);
+        for (p, m) in self.positions.iter_mut().zip(moves) {
+            let moved = world.point(*m);
+            for k in 0..3 {
+                p[k] += moved[k] - origin[k];
+            }
+        }
+        for (p, m) in self.skin.iter_mut().flat_map(|s| &mut s.local_positions).zip(moves) {
+            for k in 0..3 {
+                p[k] += m[k];
+            }
+        }
+        true
+    }
+
     /// The shape as the game poses it on `skeleton`: each vertex goes to the weighted average over
     /// its bones of `bone's transform in the skeleton * the bone's bind transform` applied to the
     /// vertex as stored. A model made on a skeleton that differs from the game's therefore moves

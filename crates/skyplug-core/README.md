@@ -73,6 +73,9 @@ decides how to present them.
 - **`face`** — `read_face_from_file`: how a save's player looks: head parts, skin tone, hair
   colour, complexion, and the face's sliders and presets. `HairCatalog::find` and `colour` turn
   them into models and colours, and `Model::tint` puts the colours on a model.
+- **`tri`** — `parse`: the shapes in FaceGen `.tri` files. `face::shapes` says which ones a
+  character's sliders and presets use, and `Mesh::shift` applies them. `examples/faces.rs` checks
+  this against the faces the game ships.
 - **`hair`** — `HairCatalog`: the head parts (`HDPT`) of a load order, as the last plugin
   to change each has them: name, kind, sex, whether it's playable, its model and texture
   set, and whether it's an extra part of another. `HairCatalog::write_patch(hidden, path)`

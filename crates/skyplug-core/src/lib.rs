@@ -17,6 +17,7 @@ pub mod records;
 pub mod render;
 pub mod saves;
 pub mod steam;
+pub mod tri;
 
 pub use steam::{DEFAULT_APPID, Edition, GameInstall};
 

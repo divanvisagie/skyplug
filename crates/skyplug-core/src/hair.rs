@@ -81,6 +81,19 @@ pub struct Hair {
     pub texture_set: Option<FormKey>,
     /// Other head parts drawn along with this one (`HNAM`), like a hair's hairline.
     pub extras: Vec<FormKey>,
+    /// The files with the shapes the model can take ([`crate::tri`]), as game paths; empty where it has none.
+    pub shapes: ShapeFiles,
+}
+
+/// A head part's `.tri` files (`NAM0`, `NAM1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShapeFiles {
+    /// A shape for each race.
+    pub race: String,
+    /// Expressions, and the thin neck of a light body (`SkinnyMorph`).
+    pub expressions: String,
+    /// The character creation screen's sliders and presets.
+    pub sliders: String,
 }
 
 impl Hair {
@@ -326,7 +339,9 @@ fn read_hair(plugin: &PluginFile, r: &Record, key: FormKey) -> Hair {
         model: String::new(),
         texture_set: None,
         extras: Vec::new(),
+        shapes: ShapeFiles::default(),
     };
+    let mut shape_kind = None;
     for s in r.subrecords() {
         match &s.kind {
             b"FULL" if !plugin.is_localized() => h.name = Some(s.string()),
@@ -338,6 +353,13 @@ fn read_hair(plugin: &PluginFile, r: &Record, key: FormKey) -> Hair {
                     FormKey { plugin, id }
                 })
             }
+            b"NAM0" => shape_kind = s.u32(),
+            b"NAM1" if !s.string().is_empty() => match shape_kind {
+                Some(0) => h.shapes.race = game_path(&s.string()),
+                Some(1) => h.shapes.expressions = game_path(&s.string()),
+                Some(2) => h.shapes.sliders = game_path(&s.string()),
+                _ => {}
+            },
             b"HNAM" => h.extras.extend(s.u32().filter(|f| *f != 0).map(|f| {
                 let (plugin, id) = plugin.resolve(f);
                 FormKey { plugin, id }

@@ -24,7 +24,7 @@ const SLIDERS: usize = 19;
 const PRESETS: usize = 4;
 /// What each slider pulls the face to: the shape for a positive value and the one for a negative. The last slider (a vampire's
 /// face) goes by the race instead. Measured on the game's own finished faces, which have their sliders baked in.
-const SLIDER_SHAPES: [(&str, &str); 18] = [
+pub const SLIDER_SHAPES: [(&str, &str); 18] = [
     ("NoseLong", "NoseShort"),
     ("NoseUp", "NoseDown"),
     ("JawDown", "JawUp"),
@@ -45,9 +45,9 @@ const SLIDER_SHAPES: [(&str, &str); 18] = [
     ("EyesForward", "EyesBack"),
 ];
 /// The families of preset shapes and which preset picks from each; the second preset isn't used.
-const PRESET_SHAPES: [(usize, &str); 3] = [(0, "NoseType"), (2, "EyesType"), (3, "LipType")];
+pub const PRESET_SHAPES: [(usize, &str); 3] = [(0, "NoseType"), (2, "EyesType"), (3, "LipType")];
 /// A slider that isn't set holds the largest number there is.
-const UNSET: f32 = 1000.0;
+pub const UNSET: f32 = 1000.0;
 /// The shape a light body's head takes, by how light it is, so its neck meets the body's.
 pub const THIN_SHAPE: &str = "SkinnyMorph";
 const MAX_PARTS: usize = 64;

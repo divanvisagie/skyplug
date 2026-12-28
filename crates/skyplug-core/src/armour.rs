@@ -1100,7 +1100,7 @@ impl Armour {
 }
 
 /// A `.strings` table: a count and data size, then (id, offset) pairs, then NUL-terminated text.
-fn parse_strings(b: &[u8]) -> Option<HashMap<u32, String>> {
+pub(crate) fn parse_strings(b: &[u8]) -> Option<HashMap<u32, String>> {
     let u32_at = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
     let count = u32_at(0)? as usize;
     let data_start = count.checked_mul(8)?.checked_add(8)?;

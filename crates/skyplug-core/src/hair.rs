@@ -125,6 +125,7 @@ pub struct HairCatalog {
     index: HashMap<FormKey, usize>,
     /// The colours (`CLFM`) characters' hair can have, as red, green and blue.
     colours: HashMap<FormKey, [u8; 3]>,
+    colour_names: HashMap<FormKey, String>,
     sources: HashMap<FormKey, Source>,
     /// Plugins in load order, by lower-case name, for ordering the patch's masters.
     order: Vec<String>,
@@ -137,7 +138,7 @@ impl HairCatalog {
         let mut index: HashMap<FormKey, usize> = HashMap::new();
         let mut hairs: Vec<Hair> = Vec::new();
         let mut sources = HashMap::new();
-        let mut colours = HashMap::new();
+        let (mut colours, mut colour_names) = (HashMap::new(), HashMap::new());
         let mut order = Vec::new();
         let mut problems = Vec::new();
         for plugin in plugins.iter().filter(|p| !p.name.eq_ignore_ascii_case(PATCH_NAME)) {
@@ -148,7 +149,9 @@ impl HairCatalog {
                         for r in &list.records {
                             let (owner, id) = plugin.resolve(r.form_id);
                             if let Some(&[red, green, blue, ..]) = r.subrecords().find(|s| s.is(b"CNAM")).map(|s| s.data) {
-                                colours.insert(FormKey { plugin: owner, id }, [red, green, blue]);
+                                let key = FormKey { plugin: owner, id };
+                                colour_names.insert(key.clone(), r.editor_id().unwrap_or_default());
+                                colours.insert(key, [red, green, blue]);
                             }
                         }
                     }
@@ -180,7 +183,7 @@ impl HairCatalog {
                 sources.insert(key, Source { record: r, masters: plugin.masters.clone(), plugin: plugin.name.clone() });
             }
         }
-        HairCatalog { hairs, index, colours, sources, order, problems }
+        HairCatalog { hairs, index, colours, colour_names, sources, order, problems }
     }
 
     /// Open the plugins named in `load_order` (lowest first) from `data_dir`; names with no file,
@@ -233,6 +236,13 @@ impl HairCatalog {
     /// The colour record with this key, as red, green and blue.
     pub fn colour(&self, key: &FormKey) -> Option<[u8; 3]> {
         self.colours.get(key).copied()
+    }
+
+    /// Every colour record, with its editor ID, by that. Most are for hair.
+    pub fn colours(&self) -> Vec<(FormKey, String, [u8; 3])> {
+        let mut all: Vec<_> = self.colours.iter().map(|(k, c)| (k.clone(), self.colour_names.get(k).cloned().unwrap_or_default(), *c)).collect();
+        all.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        all
     }
 
     /// The hairs and facial hairs a player could pick, in load order of their first plugin.

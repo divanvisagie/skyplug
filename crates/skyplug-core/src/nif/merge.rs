@@ -33,35 +33,35 @@ pub struct MergedShape {
     pub index: u32,
 }
 
-struct Raw {
-    ty: String,
-    data: Vec<u8>,
+pub(super) struct Raw {
+    pub(super) ty: String,
+    pub(super) data: Vec<u8>,
 }
 
-struct File {
-    strings: Vec<String>,
-    blocks: Vec<Raw>,
-    root: usize,
-    user_version: u32,
+pub(super) struct File {
+    pub(super) strings: Vec<String>,
+    pub(super) blocks: Vec<Raw>,
+    pub(super) root: usize,
+    pub(super) user_version: u32,
     /// The three short strings of the header (author, process script, export script), as they were.
-    export: [Vec<u8>; 3],
+    pub(super) export: [Vec<u8>; 3],
 }
 
 /// Where the numbers inside one block are, as byte offsets in it.
 #[derive(Default)]
-struct Fields {
+pub(super) struct Fields {
     /// 32-bit block numbers (-1: none).
-    refs: Vec<usize>,
+    pub(super) refs: Vec<usize>,
     /// 32-bit string numbers (-1: none).
-    strs: Vec<usize>,
+    pub(super) strs: Vec<usize>,
     /// For a node: its list of children, from the count to the end of the last child.
-    children: Option<(usize, usize)>,
+    pub(super) children: Option<(usize, usize)>,
     /// For a node or a shape: where the name is (a string number), so it can be read.
-    name: Option<usize>,
-    shape: bool,
-    node: bool,
+    pub(super) name: Option<usize>,
+    pub(super) shape: bool,
+    pub(super) node: bool,
     /// For a skin instance with body parts (`BSDismemberSkinInstance`): where each partition's body-part number (a 16-bit slot) is.
-    parts: Vec<usize>,
+    pub(super) parts: Vec<usize>,
 }
 
 fn net(r: &mut Reader, f: &mut Fields) -> Result<()> {
@@ -88,7 +88,7 @@ fn av(r: &mut Reader, f: &mut Fields) -> Result<()> {
 }
 
 /// The numbers inside a block of the kinds worn armour is made of.
-fn fields(ty: &str, data: &[u8]) -> Result<Fields> {
+pub(super) fn fields(ty: &str, data: &[u8]) -> Result<Fields> {
     let mut r = Reader::new(data);
     let r = &mut r;
     let mut f = Fields::default();
@@ -169,7 +169,7 @@ fn fields(ty: &str, data: &[u8]) -> Result<Fields> {
     Ok(f)
 }
 
-fn read_file(bytes: &[u8]) -> Result<File> {
+pub(super) fn read_file(bytes: &[u8]) -> Result<File> {
     let nl = bytes.iter().take(128).position(|&c| c == b'\n').context("no header line")?;
     ensure!(bytes.starts_with(b"Gamebryo File Format") || bytes.starts_with(b"NetImmerse File Format"), "not a NIF file");
     let mut r = Reader::new(bytes);
@@ -211,16 +211,16 @@ fn read_file(bytes: &[u8]) -> Result<File> {
     Ok(File { strings, blocks, root, user_version, export })
 }
 
-fn set_i32(data: &mut [u8], at: usize, v: i32) {
+pub(super) fn set_i32(data: &mut [u8], at: usize, v: i32) {
     data[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn get_i32(data: &[u8], at: usize) -> i32 {
+pub(super) fn get_i32(data: &[u8], at: usize) -> i32 {
     i32::from_le_bytes(data[at..at + 4].try_into().unwrap())
 }
 
 /// The name a block has (empty for none), from the file's string table.
-fn name_of(file: &File, block: &Raw, f: &Fields) -> String {
+pub(super) fn name_of(file: &File, block: &Raw, f: &Fields) -> String {
     f.name.map(|at| get_i32(&block.data, at)).and_then(|i| usize::try_from(i).ok()).and_then(|i| file.strings.get(i)).cloned().unwrap_or_default()
 }
 
@@ -410,10 +410,15 @@ pub fn merge(files: &[&[u8]], slots: Option<u32>) -> Result<Merged> {
         out.push((raw.ty.clone(), data));
     }
 
+    let file = write_file(&parsed[0], &out, &table, number[&root]);
+    Ok(Merged { bytes: file, renamed, shapes })
+}
+
+/// A model file of the blocks `out` (kind, bytes) and strings `table`, with the header of `first` and the block `root` as its root.
+pub(super) fn write_file(first: &File, out: &[(String, Vec<u8>)], table: &[String], root: i32) -> Vec<u8> {
     // The file: the header of the first, the kinds of block, sizes, strings, the blocks and the root.
-    let first = &parsed[0];
     let mut types: Vec<String> = Vec::new();
-    for (ty, _) in &out {
+    for (ty, _) in out {
         if !types.contains(ty) {
             types.push(ty.clone());
         }
@@ -433,33 +438,33 @@ pub fn merge(files: &[&[u8]], slots: Option<u32>) -> Result<Merged> {
         file.extend_from_slice(&(t.len() as u32).to_le_bytes());
         file.extend_from_slice(t.as_bytes());
     }
-    for (ty, _) in &out {
+    for (ty, _) in out {
         file.extend_from_slice(&(types.iter().position(|t| t == ty).unwrap() as u16).to_le_bytes());
     }
-    for (_, data) in &out {
+    for (_, data) in out {
         file.extend_from_slice(&(data.len() as u32).to_le_bytes());
     }
     file.extend_from_slice(&(table.len() as u32).to_le_bytes());
     file.extend_from_slice(&(table.iter().map(String::len).max().unwrap_or(0) as u32).to_le_bytes());
-    for s in &table {
+    for s in table {
         file.extend_from_slice(&(s.len() as u32).to_le_bytes());
         file.extend_from_slice(s.as_bytes());
     }
     file.extend_from_slice(&0u32.to_le_bytes()); // groups
-    for (_, data) in &out {
+    for (_, data) in out {
         file.extend_from_slice(data);
     }
     file.extend_from_slice(&1u32.to_le_bytes());
-    file.extend_from_slice(&number[&root].to_le_bytes());
-    Ok(Merged { bytes: file, renamed, shapes })
+    file.extend_from_slice(&root.to_le_bytes());
+    file
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A node-like block: name, no extra data (or these), no controller, identity transform, no collision, these children, no effects.
-    fn node_block(name: i32, extra: &[i32], children: &[i32]) -> Vec<u8> {
+    pub(in crate::nif) fn node_block(name: i32, extra: &[i32], children: &[i32]) -> Vec<u8> {
         let mut b = name.to_le_bytes().to_vec();
         b.extend_from_slice(&(extra.len() as u32).to_le_bytes());
         for e in extra {
@@ -484,7 +489,7 @@ mod tests {
         shape_with_skin(name, -1)
     }
 
-    fn shape_with_skin(name: i32, skin: i32) -> Vec<u8> {
+    pub(in crate::nif) fn shape_with_skin(name: i32, skin: i32) -> Vec<u8> {
         let mut b = node_block(name, &[], &[]);
         b.truncate(b.len() - 8); // a shape has no children or effects
         b.extend_from_slice(&[0u8; 16]);
@@ -503,7 +508,7 @@ mod tests {
     }
 
     /// A model file of these strings and blocks (the first block is the root).
-    fn model(strings: &[&str], blocks: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(in crate::nif) fn model(strings: &[&str], blocks: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut types: Vec<&str> = Vec::new();
         for (t, _) in blocks {
             if !types.contains(t) {
@@ -547,7 +552,7 @@ mod tests {
     }
 
     /// What a merged file holds, as (type, name, children) per block.
-    fn describe(bytes: &[u8]) -> Vec<(String, String, Vec<i32>)> {
+    pub(in crate::nif) fn describe(bytes: &[u8]) -> Vec<(String, String, Vec<i32>)> {
         let f = read_file(bytes).unwrap();
         f.blocks
             .iter()

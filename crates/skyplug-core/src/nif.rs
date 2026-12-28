@@ -34,8 +34,10 @@ use std::fmt;
 
 use anyhow::{Context, Result, ensure, bail};
 
+mod facegen;
 mod merge;
 pub use merge::{Merged, MergedShape, merge};
+pub use facegen::change_hair;
 
 const VERSION_SSE: u32 = 0x1402_0007;
 const BS_SSE: u32 = 100;

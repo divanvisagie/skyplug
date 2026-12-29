@@ -486,11 +486,30 @@ impl ArmourCatalog {
 
     /// The plugins that have armour records (adding or changing), with how many, in load order.
     pub fn plugins_with_armours(&self) -> Vec<(String, usize)> {
-        self.plugins
-            .iter()
-            .filter(|p| p.has_group(b"ARMO"))
-            .filter_map(|p| p.count(b"ARMO").ok().filter(|&n| n > 0).map(|n| (p.name.clone(), n)))
-            .collect()
+        self.plugins_with(b"ARMO")
+    }
+
+    /// The plugins that add or change weapons, in load order, with how many.
+    pub fn plugins_with_weapons(&self) -> Vec<(String, usize)> {
+        self.plugins_with(b"WEAP")
+    }
+
+    fn plugins_with(&self, label: &[u8; 4]) -> Vec<(String, usize)> {
+        self.plugins.iter().filter(|p| p.has_group(label)).filter_map(|p| p.count(label).ok().filter(|&n| n > 0).map(|n| (p.name.clone(), n))).collect()
+    }
+
+    /// The weapons `plugin` adds or changes, by name, as it has them. `resolver` is as for [`Self::armours_in`].
+    pub fn weapons_in(&self, plugin: &str, resolver: Option<&AssetResolver>) -> Result<Vec<Weapon>> {
+        let file = self.plugins.iter().find(|p| p.name.eq_ignore_ascii_case(plugin)).with_context(|| format!("{plugin} isn't in the load order"))?;
+        let strings = if file.is_localized() { resolver.and_then(|r| self.string_table(r, file)) } else { None };
+        let mut tables = StringTables::new();
+        let read = |r: &Record| {
+            let (plugin, id) = file.resolve(r.form_id);
+            self.read_weapon(file, r, FormKey { plugin, id }, strings.as_ref(), resolver, &mut tables)
+        };
+        let mut out: Vec<Weapon> = file.records(b"WEAP")?.records.iter().map(read).collect();
+        out.sort_by_cached_key(|w| w.label().to_lowercase());
+        Ok(out)
     }
 
     /// The armours `plugin` adds or changes. `resolver` finds the string tables for names;
@@ -2004,6 +2023,11 @@ mod tests {
         assert_eq!(dagger.plugin, "Later.esp");
         assert_eq!(dagger.defined_in, "Base.esp");
         assert_eq!((dagger.stats.value, dagger.stats.weight), (10, 2.0));
+
+        assert_eq!(catalog.plugins_with_weapons(), [("Base.esp".to_string(), 2), ("Later.esp".to_string(), 1)]);
+        let names: Vec<_> = catalog.weapons_in("base.esp", None).unwrap().into_iter().map(|w| (w.key.id, w.stats.damage)).collect();
+        assert_eq!(names, [(0x200, 4), (0x201, 15)], "by name, each as that plugin has it");
+        assert!(catalog.weapons_in("Nope.esp", None).is_err());
     }
 
     #[test]

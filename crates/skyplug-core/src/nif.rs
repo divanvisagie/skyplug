@@ -37,7 +37,7 @@ use anyhow::{Context, Result, ensure, bail};
 mod facegen;
 mod merge;
 pub use merge::{Merged, MergedShape, merge};
-pub use facegen::change_hair;
+pub use facegen::change_parts;
 
 const VERSION_SSE: u32 = 0x1402_0007;
 const BS_SSE: u32 = 100;
@@ -687,6 +687,8 @@ struct Shape {
     own: Option<Geometry>,
     /// A `BSDynamicTriShape`'s positions, for when its vertex data has none.
     dynamic: Vec<[f32; 3]>,
+    /// Where those are in the block.
+    dynamic_at: usize,
     /// Where the bounding sphere is in the block (a `BSTriShape`; unused for an `NiTriShape`).
     bound_at: usize,
 }
@@ -719,7 +721,7 @@ fn bs_tri_shape(r: &mut Reader, strings: &[String]) -> Result<Shape> {
         }
         own = Some(g);
     }
-    Ok(Shape { av, skin, shader, alpha, data: -1, own, dynamic: Vec::new(), bound_at })
+    Ok(Shape { av, skin, shader, alpha, data: -1, own, dynamic: Vec::new(), dynamic_at: 0, bound_at })
 }
 
 /// `BSDynamicTriShape` (faces and hair): a `BSTriShape`, then its positions again as 16-byte
@@ -730,6 +732,7 @@ fn bs_dynamic_tri_shape(r: &mut Reader, strings: &[String]) -> Result<Shape> {
     ensure!(r.u32()? == 0, "particle data isn't supported");
     let size = r.u32()? as usize;
     ensure!(size.is_multiple_of(16), "dynamic data of {size} bytes isn't whole vectors");
+    shape.dynamic_at = r.p;
     for v in r.take(size)?.chunks_exact(16) {
         let f = |o: usize| f32::from_le_bytes(v[o..o + 4].try_into().unwrap());
         shape.dynamic.push([f(0), f(4), f(8)]);
@@ -747,7 +750,7 @@ fn ni_tri_shape(r: &mut Reader, strings: &[String]) -> Result<Shape> {
     r.skip(materials * 8)?; // material names and extra data
     r.skip(4 + 1)?; // active material, needs-update flag
     let (shader, alpha) = (r.i32()?, r.i32()?);
-    Ok(Shape { av, skin, shader, alpha, data, own: None, dynamic: Vec::new(), bound_at: usize::MAX })
+    Ok(Shape { av, skin, shader, alpha, data, own: None, dynamic: Vec::new(), dynamic_at: 0, bound_at: usize::MAX })
 }
 
 fn ni_tri_shape_data(r: &mut Reader) -> Result<Geometry> {
@@ -1191,6 +1194,32 @@ pub fn replace_positions(bytes: &[u8], edits: &[(&str, &[[f32; 3]])]) -> Result<
             let at = starts[index] + shape.bound_at;
             for (k, c) in centre.iter().chain(std::iter::once(&radius)).enumerate() {
                 out[at + 4 * k..at + 4 * k + 4].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A copy of the NIF `bytes` in which each vertex of the face or hair shapes (`BSDynamicTriShape`) named in `edits` is moved by as much as
+/// given, in the shape's own space; every other byte is as it was (the bounding sphere too: a face is moved by little).
+pub fn shift_dynamic(bytes: &[u8], edits: &[(&str, Vec<[f32; 3]>)]) -> Result<Vec<u8>> {
+    let (_, blocks, starts) = parse_blocks(bytes)?;
+    let mut out = bytes.to_vec();
+    for (name, moves) in edits {
+        let (index, shape) = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| match b {
+                Some(Block::Shape(s)) if s.av.name == *name => Some((i, s)),
+                _ => None,
+            })
+            .with_context(|| format!("the file has no shape named '{name}'"))?;
+        ensure!(!shape.dynamic.is_empty(), "'{name}' is not a face or hair shape");
+        ensure!(shape.dynamic.len() == moves.len(), "'{name}' has {} vertices, {} moves given", shape.dynamic.len(), moves.len());
+        for (v, (p, m)) in shape.dynamic.iter().zip(moves).enumerate() {
+            for k in 0..3 {
+                let at = starts[index] + shape.dynamic_at + 16 * v + 4 * k;
+                out[at..at + 4].copy_from_slice(&(p[k] + m[k]).to_le_bytes());
             }
         }
     }
@@ -2332,6 +2361,17 @@ pub(crate) mod tests {
         assert_eq!(m.triangles, [[0, 1, 2]]);
         assert_eq!(m.uvs, [[0.0, 0.0], [1.0, 0.0], [0.0, 0.5]], "UVs come from the partition");
         assert_eq!(m.normals.len(), 3);
+    }
+
+    #[test]
+    fn shifting_a_face_shape_moves_its_vertices_and_nothing_else() {
+        let before = dynamic_hair(&[[0.0, 0.0, 120.0], [1.0, 0.0, 120.0], [0.0, 1.0, 121.0]], 0);
+        let after = shift_dynamic(&before, &[("Hair", vec![[0.0; 3], [0.5, 0.0, -1.0], [0.0; 3]])]).unwrap();
+        assert_eq!(parse(&after).unwrap().meshes[0].positions, [[0.0, 0.0, 120.0], [1.5, 0.0, 119.0], [0.0, 1.0, 121.0]]);
+        assert_eq!(before.len(), after.len());
+        assert!(before.iter().zip(&after).filter(|(a, b)| a != b).count() <= 8);
+        assert!(shift_dynamic(&before, &[("Hair", vec![[0.0; 3]])]).is_err());
+        assert!(shift_dynamic(&before, &[("Beard", vec![])]).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Changing the hair of a finished face.
+//! Changing the head parts (hair, eyes) of a finished face.
 //!
 //! The game draws a character from a finished face file: one shape for each head part, named by the part's editor id, all under the node
 //! `BSFaceGenNiNodeSkinned`, with the hair colour written into the material of each shape that takes it. When the character's record names
@@ -15,7 +15,7 @@ const HAIR_TINT: u32 = 6;
 /// A copy of the finished face `face` without the shapes named in `gone`, with the shape of each model in `parts` (editor id, the part's
 /// own model file) in their place, and with every hair-tinted material in the hair colour `colour` (as the colour's record has it).
 /// The parts must hang on bones the face already has.
-pub fn change_hair(face: &[u8], gone: &[&str], parts: &[(&str, &[u8])], colour: [u8; 3]) -> Result<Vec<u8>> {
+pub fn change_parts(face: &[u8], gone: &[&str], parts: &[(&str, &[u8])], colour: [u8; 3]) -> Result<Vec<u8>> {
     let mut base = read_file(face).context("the finished face")?;
     let named = |f: &File, want: &str| -> Result<Option<usize>> {
         for (i, b) in f.blocks.iter().enumerate() {
@@ -186,7 +186,7 @@ mod tests {
             ],
         );
         let part = model(&["Root", "Curls", "Bone"], &[("NiNode", node_block(0, &[], &[1, 3])), ("BSTriShape", shape(1, 2)), ("BSLightingShaderProperty", material(6)), ("NiNode", node_block(2, &[], &[]))]);
-        let new = change_hair(&face, &["OldHair"], &[("NewHair", &part)], [51, 102, 0]).unwrap();
+        let new = change_parts(&face, &["OldHair"], &[("NewHair", &part)], [51, 102, 0]).unwrap();
         let blocks = describe(&new);
         let names: Vec<&str> = blocks.iter().filter(|b| b.0 == "BSTriShape").map(|b| b.1.as_str()).collect();
         assert_eq!(names, ["Head", "Brows", "NewHair"], "the old hair is gone and the new one has the part's name");
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(tints, [[0.0; 3], [0.4, 0.8, 0.0], [0.4, 0.8, 0.0]], "only the materials that take the hair colour have it");
 
         // Taking away what isn't there, and a part on a bone the face hasn't got, are errors.
-        assert!(change_hair(&face, &["Beard"], &[], [0; 3]).is_err());
-        assert!(change_hair(&part, &[], &[], [0; 3]).is_err());
+        assert!(change_parts(&face, &["Beard"], &[], [0; 3]).is_err());
+        assert!(change_parts(&part, &[], &[], [0; 3]).is_err());
     }
 }

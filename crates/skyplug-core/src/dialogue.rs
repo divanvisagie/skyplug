@@ -13,7 +13,7 @@ use crate::GamePaths;
 use crate::armour::{FormKey, parse_strings};
 use crate::assets::AssetResolver;
 use crate::conditions::{self as cond, Condition, Names, On, Said};
-use crate::voice::Spoken;
+use crate::voice::{Recording, Spoken, Voices};
 use crate::records::{PluginFile, Record, Sub, decode_text};
 
 /// The faction the game puts whoever follows the player in.
@@ -137,6 +137,22 @@ pub struct NpcDialogue {
     pub lines: Vec<Line>,
 }
 
+/// A recording in a voice and what is said in it, whoever may say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub line: FormKey,
+    /// Which of the line's responses it is.
+    pub number: u8,
+    /// `None` if the load order has no words for it: the line is gone, or was never given any.
+    pub says: Option<String>,
+    /// What the player says to get it.
+    pub prompt: Option<String>,
+    /// Editor IDs; empty where there are none.
+    pub topic: String,
+    pub quest: String,
+    pub file: Recording,
+}
+
 #[derive(Debug, Default, Clone)]
 struct RawTopic {
     editor_id: String,
@@ -153,8 +169,8 @@ struct RawLine {
     plugin: String,
     topic: FormKey,
     says: Vec<String>,
-    /// The number of each response, also of those without a text.
-    numbers: Vec<u8>,
+    /// The number of each response, also of those without a text, and which of `says` is its.
+    numbers: Vec<(u8, Option<usize>)>,
     prompt: Option<String>,
     links: Vec<FormKey>,
     walk_away: Option<FormKey>,
@@ -484,7 +500,7 @@ impl DialogueCatalog {
                     plugin: line.plugin.clone(),
                     topic: at,
                     says: words_of.says.clone(),
-                    spoken: words_of.numbers.iter().map(|n| Spoken::new(from, *n, its_quest, its_topic)).collect(),
+                    spoken: words_of.numbers.iter().map(|(n, _)| Spoken::new(from, *n, its_quest, its_topic)).collect(),
                     prompt: line.prompt.clone().filter(|p| topic.prompt.as_ref() != Some(p)),
                     dead_links: line.links.len() - links.len(),
                     links,
@@ -503,6 +519,30 @@ impl DialogueCatalog {
             out.topics.push(topic);
         }
         Ok(out)
+    }
+
+    /// All the recordings there are in a voice, by their words; after them the noises, "(Laughing)", and last those without any.
+    pub fn recorded(&self, voices: &Voices) -> Vec<Recorded> {
+        let of = |(key, number): (FormKey, u8)| {
+            let line = self.lines.get(&key);
+            let topic = line.and_then(|l| self.topics.get(&l.topic));
+            let quest = topic.and_then(|t| self.quests.get(t.quest.as_ref()?)).map_or("", |q| &q.editor_id);
+            let editor_id = topic.map_or("", |t| &t.editor_id);
+            let says = line.and_then(|l| l.numbers.iter().find(|(n, _)| *n == number)?.1.map(|i| l.says[i].clone()));
+            Some(Recorded {
+                file: voices.find(&Spoken::new(&key, number, quest, editor_id))?,
+                prompt: line.and_then(|l| l.prompt.clone()).or_else(|| topic?.prompt.clone()),
+                topic: editor_id.to_string(),
+                quest: quest.to_string(),
+                line: key,
+                number,
+                says,
+            })
+        };
+        let mut out: Vec<Recorded> = voices.recorded().filter_map(of).collect();
+        let words = |s: &str| (s.starts_with('('), s.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase());
+        out.sort_by_cached_key(|r| (r.says.is_none(), r.says.as_deref().map(words), r.line.plugin.clone(), r.line.id, r.number));
+        out
     }
 
     /// How a topic comes up.
@@ -829,8 +869,15 @@ fn read_line(plugin: &PluginFile, texts: &Texts, r: &Record, topic: FormKey) -> 
     };
     for s in r.subrecords() {
         match &s.kind {
-            b"NAM1" => l.says.extend(texts.get(&s, true)),
-            b"TRDT" if s.data.len() >= 13 => l.numbers.push(s.data[12]),
+            b"NAM1" => {
+                if let Some(text) = texts.get(&s, true) {
+                    if let Some((_, says)) = l.numbers.last_mut() {
+                        *says = Some(l.says.len());
+                    }
+                    l.says.push(text);
+                }
+            }
+            b"TRDT" if s.data.len() >= 13 => l.numbers.push((s.data[12], None)),
             b"RNAM" => l.prompt = texts.get(&s, false),
             b"TCLT" => l.links.extend(form_of(plugin, &s)),
             b"TWAT" => l.walk_away = form_of(plugin, &s),
@@ -1177,6 +1224,38 @@ mod tests {
     }
 
     #[test]
+    fn a_voices_recordings_are_listed_by_their_words_whoever_says_them() {
+        let dir = temp_dir("dialogue_recorded");
+        let response = |number: u8, says: &str| {
+            let mut data = vec![0u8; 24];
+            data[12] = number;
+            [sub(b"TRDT", &data), sub(b"NAM1", &zstr(says))].concat()
+        };
+        // The first response has no words; the second's must not be taken for it.
+        let two = record(b"INFO", 0x207, &[response(1, ""), response(2, "after a pause.")], false);
+        let dialogue = [
+            topic(0x100, "Time?", b"CUST"), within(0x100, &[line(0x206, "...Zebra.", &[], &[]), two]),
+            topic(0x105, "", b"IDAT"), within(0x105, &[line(0x208, "(Laughing)", &[], &[])]),
+        ];
+        write(&dir, "A.esp", &base(&dialogue, &[]));
+        let at = dir.join("sound/voice/a.esp/sultry");
+        std::fs::create_dir_all(&at).unwrap();
+        for f in ["chat_topic100_00000206_1.fuz", "chat_topic100_00000207_1.fuz", "chat_topic100_00000207_2.fuz", "x_y_00000208_1.fuz", "gone_00_00000299_1.fuz"] {
+            std::fs::write(at.join(f), b"").unwrap();
+        }
+        let all = open(&dir, &["A.esp"]).recorded(&Voices::of(&AssetResolver::new(&dir, []), "Sultry"));
+        let got: Vec<_> = all.iter().map(|r| (r.says.as_deref(), r.line.id, r.number, r.prompt.as_deref(), r.topic.as_str(), r.file.named_right)).collect();
+        assert_eq!(got, [
+            (Some("after a pause."), 0x207, 2, Some("Time?"), "Topic100", true),
+            (Some("...Zebra."), 0x206, 1, Some("Time?"), "Topic100", true),
+            (Some("(Laughing)"), 0x208, 1, None, "Topic105", false),
+            (None, 0x207, 1, Some("Time?"), "Topic100", true),
+            (None, 0x299, 1, None, "", false),
+        ]);
+        assert_eq!((all[0].quest.as_str(), all[4].quest.as_str()), ("Chat", ""));
+    }
+
+    #[test]
     fn a_table_of_sized_strings_is_read_and_a_damaged_one_is_not() {
         let mut b = [id(2), id(0), id(7), id(0), id(9), id(8)].concat();
         b.extend([id(4), b"Yes\0".to_vec(), id(3), b"No\0".to_vec()].concat());
@@ -1215,6 +1294,12 @@ mod tests {
                 println!("    {fit:?}: {} responses, {} recorded, {} named otherwise {:?}", all.len(), all.iter().filter(|a| a.1.is_some()).count(), odd.len(), odd.iter().take(3).collect::<Vec<_>>());
             }
             println!("    recordings found in {took:?}");
+            let t = std::time::Instant::now();
+            let whole = c.recorded(&voices);
+            println!("    {} recordings in the voice, {} without words, {} named otherwise, listed in {:?}", whole.len(), whole.iter().filter(|r| r.says.is_none()).count(), whole.iter().filter(|r| !r.file.named_right).count(), t.elapsed());
+            for r in whole.iter().step_by(whole.len() / 6 + 1).chain(whole.iter().filter(|r| r.says.is_none()).take(6)) {
+                println!("      {:?} {:06X} of {} {} [{:?}] {}", r.says, r.line.id, r.line.plugin, r.number, r.prompt, r.file.path);
+            }
             for s in d.lines.iter().flat_map(|l| &l.conditions).filter(|s| !s.decoded).map(|s| &s.text).collect::<std::collections::BTreeSet<_>>().iter().take(12) {
                 println!("    ? {s}");
             }

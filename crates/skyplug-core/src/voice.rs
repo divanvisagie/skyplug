@@ -114,6 +114,11 @@ impl Voices {
         self.files.is_empty()
     }
 
+    /// Which responses have a recording: the response's record as the files' names give it, and the number.
+    pub fn recorded(&self) -> impl Iterator<Item = (FormKey, u8)> + '_ {
+        self.files.keys().map(|(plugin, id, number)| (FormKey { plugin: plugin.clone(), id: *id }, *number))
+    }
+
     pub fn find(&self, s: &Spoken) -> Option<Recording> {
         let all = self.files.get(&(s.line.plugin.to_lowercase(), s.line.id & 0x00FF_FFFF, s.number))?;
         let best = all.iter().min_by_key(|f| (f.stem != s.stem, f.order))?;
@@ -177,6 +182,9 @@ mod tests {
         let v = Voices::of(&AssetResolver::new(&dir, [bsa]), "SULTRY");
         let find = |id, n| v.find(&spoken("My.esp", id, n, "Q", "T")).map(|r| (r.path.rsplit('\\').next().unwrap().to_string(), r.named_right));
         assert_eq!(v.len(), 4);
+        let mut all: Vec<_> = v.recorded().map(|(k, n)| (k.plugin, k.id, n)).collect();
+        all.sort();
+        assert_eq!(all, [("my.esp".into(), 0x801, 1), ("my.esp".into(), 0x801, 2), ("my.esp".into(), 0x802, 1), ("my.esp".into(), 0x803, 1)]);
         assert_eq!(find(0x801, 1), Some(("q_t_00000801_1.wav".into(), true)), "loose");
         assert_eq!(find(0x801, 2), Some(("q_t_00000801_2.fuz".into(), true)));
         assert_eq!(find(0x802, 1), Some(("other_00000802_1.fuz".into(), false)));

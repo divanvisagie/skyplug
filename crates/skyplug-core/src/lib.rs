@@ -7,7 +7,9 @@ use anyhow::Result;
 pub mod armour;
 pub mod assets;
 pub mod bsa;
+pub mod conditions;
 pub mod dds;
+pub mod dialogue;
 pub mod face;
 pub mod hair;
 pub mod nif;
@@ -23,6 +25,7 @@ pub mod render;
 pub mod saves;
 pub mod steam;
 pub mod tri;
+pub mod voice;
 
 pub use steam::{DEFAULT_APPID, Edition, GameInstall};
 

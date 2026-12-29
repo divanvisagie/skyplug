@@ -78,6 +78,13 @@ decides how to present them.
   body paint in the `.skse` file beside it. `Model::paint` puts both on a skin mesh.
   `save_painted_copy` saves the character with other body paint, as a new save.
 - **`paintpacks`** — the body paint designs the installed packs offer in RaceMenu, from their scripts.
+- **`dialogue`** — `DialogueCatalog`: the load order's topics and responses. `of` says what one
+  character can say, whether it is written for them, for their kind or for anyone, what leads to
+  what, and when.
+- **`conditions`** — reads the conditions (`CTDA`) of a record and says them in words, and says so
+  where one isn't decoded. Function names are xEdit's.
+- **`voice`** — `Voices`: finds the recording of a response, loose or in an archive; `audio` takes
+  the sound out of a `.fuz`. Decoding it is left to the caller.
 - **`tri`** — `parse`: the shapes in FaceGen `.tri` files. `face::shapes` says which ones a
   character's sliders and presets use, and `Mesh::shift` applies them. `examples/faces.rs` checks
   this against the faces the game ships.

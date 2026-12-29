@@ -257,6 +257,30 @@ impl PluginFile {
         Ok(list)
     }
 
+    /// The records of these `kinds` anywhere under the top-level groups labelled `label`, however deep, each with the label of the group
+    /// it is right inside: the topic (`DIAL`) a response (`INFO`) belongs to. Bodies of other kinds aren't read.
+    pub fn records_within(&self, label: &[u8; 4], kinds: &[&[u8; 4]], mut each: impl FnMut(u32, Record)) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        for buf in self.group_bytes(label)? {
+            let mut left = vec![(0, &buf[..])];
+            while let Some((parent, inside)) = left.pop() {
+                walk(
+                    inside,
+                    |raw| {
+                        if kinds.contains(&&raw.kind) {
+                            match raw.into_record() {
+                                Ok(r) => each(parent, r),
+                                Err(e) => problems.push(e),
+                            }
+                        }
+                    },
+                    |group| left.push((u32_at(group, 8), &group[HEADER_LEN..])),
+                );
+            }
+        }
+        Ok(problems)
+    }
+
     /// The plugin that defines the record `form_id` refers to: the master its top byte
     /// indexes, or this plugin if the index is past the masters. `id` is the 24-bit part.
     pub fn resolve(&self, form_id: u32) -> (String, u32) {
@@ -464,6 +488,17 @@ pub(crate) mod tests {
         let subs: Vec<_> = list.records[0].subrecords().collect();
         assert_eq!(subs[0].data.len(), 70_000);
         assert_eq!(list.records[0].editor_id().as_deref(), Some("AfterBig"));
+    }
+
+    #[test]
+    fn records_within_reach_nested_groups_and_say_whose_they_are() {
+        let inner = group(&0x0100_0010u32.to_le_bytes(), &[record(b"INFO", 0x0100_0011, &[], false), record(b"ACHR", 0x0100_0012, &[], false)]);
+        let outer = group(b"\x05\0\0\0", &[inner]);
+        let bytes = plugin(0, &["Skyrim.esm"], &[group(b"DIAL", &[record(b"DIAL", 0x0100_0010, &[], false), outer])]);
+        let f = PluginFile::open(write(&temp("rec_within"), "W.esp", &bytes)).unwrap();
+        let mut seen = Vec::new();
+        assert!(f.records_within(b"DIAL", &[b"INFO", b"DIAL"], |parent, r| seen.push((parent, r.form_id))).unwrap().is_empty());
+        assert_eq!(seen, [(0, 0x0100_0010), (0x0100_0010, 0x0100_0011)]);
     }
 
     #[test]

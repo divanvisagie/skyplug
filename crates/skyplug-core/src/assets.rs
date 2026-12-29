@@ -198,6 +198,25 @@ impl AssetResolver {
         }
     }
 
+    /// The names in a folder of loose files, lower case and in order; none if there is no such folder.
+    pub fn loose_names(&self, folder: &str) -> Vec<String> {
+        let folder = normalize(folder);
+        let mut out = Vec::new();
+        'roots: for root in self.overlays.iter().chain(std::iter::once(&self.data_dir)) {
+            let mut cur = root.clone();
+            for comp in folder.split('\\') {
+                match self.listing(&cur).get(comp) {
+                    Some(real) => cur.push(real.clone()),
+                    None => continue 'roots,
+                }
+            }
+            out.extend(self.listing(&cur).keys().cloned());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn find_loose(&self, path: &str) -> Option<PathBuf> {
         self.overlays.iter().chain(std::iter::once(&self.data_dir)).find_map(|root| self.find_loose_in(root, path))
     }

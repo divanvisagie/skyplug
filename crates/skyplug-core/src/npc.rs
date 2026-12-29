@@ -52,6 +52,8 @@ pub struct NpcLook {
     pub face: Face,
     /// 0 to 100.
     pub weight: f32,
+    /// How tall next to their race; 1 is as tall.
+    pub height: f32,
     pub tints: Vec<TintLayer>,
     /// The outfit, and the weapons carried.
     pub outfit: Outfit,
@@ -75,6 +77,7 @@ struct Npc {
     sliders: Vec<f32>,
     presets: Vec<i32>,
     weight: f32,
+    height: Option<f32>,
     tints: Vec<TintLayer>,
     outfit: Option<FormKey>,
     carried: Vec<FormKey>,
@@ -277,7 +280,7 @@ impl NpcCatalog {
             sliders: traits.sliders.clone(),
             presets: traits.presets.clone(),
         };
-        Ok(NpcLook { female, face, weight: traits.weight, tints: traits.tints.iter().filter(|t| t.strength > 0.0).cloned().collect(), outfit, notes })
+        Ok(NpcLook { female, face, weight: traits.weight, height: traits.height.unwrap_or(1.0), tints: traits.tints.iter().filter(|t| t.strength > 0.0).cloned().collect(), outfit, notes })
     }
 
     /// What a character can do: their level, class, skills, spells and perks. Names are read as for [`Self::all`].
@@ -448,6 +451,7 @@ fn read_npc(plugin: &PluginFile, r: &Record) -> Npc {
             b"SPLO" => n.spells.extend(key(s.data)),
             b"PRKR" => n.perks.extend(key(s.data).map(|p| (p, s.data.get(4).copied().unwrap_or(0)))),
             b"DNAM" if s.data.len() >= 36 => n.skills = std::array::from_fn(|i| i32::from(s.data[i]) + i32::from(s.data[18 + i])),
+            b"NAM6" => n.height = floats(s.data).first().copied(),
             b"NAM7" => n.weight = floats(s.data).first().copied().unwrap_or(100.0),
             b"NAM9" => n.sliders = floats(s.data),
             b"NAMA" => n.presets = s.data.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect(),

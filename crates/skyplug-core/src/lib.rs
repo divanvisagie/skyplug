@@ -17,6 +17,7 @@ pub mod outfit;
 pub mod paint;
 pub mod paintpacks;
 pub mod plugins;
+pub mod racemenu;
 pub mod records;
 pub mod render;
 pub mod saves;

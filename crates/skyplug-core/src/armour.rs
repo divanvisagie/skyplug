@@ -30,6 +30,7 @@ pub use group::{AddonModels, GroupModel, MergedBody, GroupEffect, GroupEnchantme
 pub use recipe::{Ingredient, Recipe, ARMOUR_TABLE_KEYWORD, FORGE_KEYWORD, FORGE_PLUGIN};
 
 use crate::assets::AssetResolver;
+use crate::paint::{TintLayer, TintMask};
 use crate::records::{PluginFile, Record, decode_text};
 
 /// Which record a FormID means once the plugin it was written in is taken into account.
@@ -96,6 +97,52 @@ struct Magic {
 
 /// String tables by plugin name, read when first needed while resolving names.
 type StringTables = HashMap<String, Option<HashMap<u32, String>>>;
+
+/// A mask a race's face can be tinted with: makeup, warpaint, dirt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceMask {
+    /// Its number, by which a character's tint layers ([`crate::paint::TintLayer`]) name it.
+    pub index: u16,
+    /// As the record has it.
+    pub path: String,
+    /// What it is for: 1 lips, 2 cheeks, 3 eyeliner, 4 upper eye socket, 5 lower eye socket, 6 the skin tone, 7 paint, 8 laugh lines,
+    /// 9 lower cheeks, 10 nose, 11 chin, 12 neck, 13 forehead, 14 dirt. Tattoos and freckles say nothing.
+    pub kind: Option<u16>,
+    /// The colours the character creation screen offers for it (`CLFM`).
+    pub colours: Vec<FormKey>,
+}
+
+impl FaceMask {
+    /// The mask that is the skin tone itself, over the whole face.
+    pub const SKIN_TONE: u16 = 6;
+}
+
+/// What a race's face can be painted and textured with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FaceChoices {
+    pub masks: Vec<FaceMask>,
+    /// The complexions: texture sets for the face, with their editor IDs.
+    pub complexions: Vec<(FormKey, String)>,
+}
+
+impl FaceChoices {
+    pub fn mask(&self, index: u16) -> Option<&FaceMask> {
+        self.masks.iter().find(|m| m.index == index)
+    }
+
+    /// The layers of paint ready to mix into the face's colours, and the numbers of those this race has no mask for.
+    pub fn make_up(&self, layers: &[TintLayer]) -> (Vec<TintMask>, Vec<u16>) {
+        let (mut out, mut unknown) = (Vec::new(), Vec::new());
+        for t in layers {
+            let mask = self.mask(t.index);
+            match t.texture.clone().or_else(|| mask.map(|m| m.path.clone())) {
+                Some(path) => out.push(TintMask { path, colour: t.colour, strength: t.strength, skin: mask.is_some_and(|m| m.kind == Some(FaceMask::SKIN_TONE)) }),
+                None => unknown.push(t.index),
+            }
+        }
+        (out, unknown)
+    }
+}
 
 /// Which body a model is for: armours have a mesh for women and one for men.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -343,6 +390,7 @@ pub struct ArmourCatalog {
     magic: HashMap<FormKey, Magic>,
     /// Texture sets (`TXST`), each as the `TX00`..`TX07` paths by NIF texture slot (see [`TXST_TO_NIF_SLOT`]).
     texture_sets: HashMap<FormKey, Vec<String>>,
+    texture_set_names: HashMap<FormKey, String>,
     /// Plugins that couldn't be read, and records skipped, with why.
     problems: Vec<String>,
     language: String,
@@ -354,7 +402,7 @@ impl ArmourCatalog {
         let mut armas = HashMap::new();
         let mut arma_records = HashMap::new();
         let (mut keywords, mut magic) = (HashMap::new(), HashMap::new());
-        let mut texture_sets = HashMap::new();
+        let (mut texture_sets, mut texture_set_names) = (HashMap::new(), HashMap::new());
         let mut problems = Vec::new();
         for plugin in &plugins {
             if plugin.has_group(b"TXST") {
@@ -362,7 +410,9 @@ impl ArmourCatalog {
                     Ok(list) => {
                         for r in &list.records {
                             let (plugin_name, id) = plugin.resolve(r.form_id);
-                            texture_sets.insert(FormKey { plugin: plugin_name, id }, read_texture_set(r));
+                            let key = FormKey { plugin: plugin_name, id };
+                            texture_set_names.extend(r.editor_id().map(|name| (key.clone(), name)));
+                            texture_sets.insert(key, read_texture_set(r));
                         }
                     }
                     Err(e) => problems.push(format!("{}: {e:#}", plugin.name)),
@@ -403,7 +453,7 @@ impl ArmourCatalog {
                 Err(e) => problems.push(format!("{}: {e:#}", plugin.name)),
             }
         }
-        ArmourCatalog { plugins, armas, arma_records, keywords, magic, texture_sets, problems, language: "english".into() }
+        ArmourCatalog { plugins, armas, arma_records, keywords, magic, texture_sets, texture_set_names, problems, language: "english".into() }
     }
 
     /// Open the plugins named in `load_order` (lowest first) from `data_dir`. Names with no
@@ -450,27 +500,38 @@ impl ArmourCatalog {
         self.texture_sets.get(key).map(Vec::as_slice)
     }
 
-    /// The masks a race's face can be tinted with (makeup, warpaint, dirt), as game paths by their number, for one sex. A save's tint
-    /// layers ([`crate::paint::TintLayer`]) name them by it. From the last plugin in the load order that has the race.
-    pub fn tint_masks(&self, race: &str, female: bool) -> HashMap<u16, String> {
+    /// What a race's face can be painted and textured with, for one sex. From the last plugin in the load order that has the race.
+    pub fn face_choices(&self, race: &str, female: bool) -> FaceChoices {
         let found = self.plugins.iter().rev().filter(|p| p.has_group(b"RACE")).find_map(|p| {
             let list = p.records(b"RACE").ok()?;
-            list.records.into_iter().find(|r| r.editor_id().is_some_and(|e| e.eq_ignore_ascii_case(race)))
+            list.records.into_iter().find(|r| r.editor_id().is_some_and(|e| e.eq_ignore_ascii_case(race))).map(|r| (p, r))
         });
-        let mut masks = HashMap::new();
+        let mut out = FaceChoices::default();
+        let Some((plugin, record)) = found else { return out };
+        let key = |s: &crate::records::Sub| s.u32().filter(|f| *f != 0).map(|f| plugin.resolve(f)).map(|(plugin, id)| FormKey { plugin, id });
         let (mut woman, mut index) = (false, 0);
-        for s in found.iter().flat_map(|r| r.subrecords()) {
+        for s in record.subrecords() {
             match &s.kind {
                 b"MNAM" => woman = false,
                 b"FNAM" => woman = true,
+                _ if woman != female => {}
+                b"FTSM" | b"FTSF" => out.complexions.extend(key(&s).map(|k| (k.clone(), self.texture_set_names.get(&k).cloned().unwrap_or_default()))),
                 b"TINI" if s.data.len() >= 2 => index = u16::from_le_bytes([s.data[0], s.data[1]]),
-                b"TINT" if woman == female => {
-                    masks.insert(index, s.string());
+                b"TINT" => out.masks.push(FaceMask { index, path: s.string(), kind: None, colours: Vec::new() }),
+                b"TINP" if s.data.len() >= 2 => {
+                    if let Some(m) = out.masks.last_mut().filter(|m| m.index == index) {
+                        m.kind = Some(u16::from_le_bytes([s.data[0], s.data[1]]));
+                    }
+                }
+                b"TINC" => {
+                    if let Some(m) = out.masks.last_mut().filter(|m| m.index == index) {
+                        m.colours.extend(key(&s).filter(|k| !m.colours.contains(k)));
+                    }
                 }
                 _ => {}
             }
         }
-        masks
+        out
     }
 
     /// Plugins and records that couldn't be read.
@@ -1147,19 +1208,29 @@ mod tests {
     }
 
     #[test]
-    fn a_races_tint_masks_are_by_number_and_sex_from_the_last_plugin_that_has_it() {
+    fn a_races_face_choices_are_by_sex_from_the_last_plugin_that_has_it() {
         let dir = temp_dir("tint_masks");
         let race = |man: &str, woman: &str| {
             let mask = |n: u16, path: &str| [sub(b"TINI", &n.to_le_bytes()), sub(b"TINT", &zstr(path))].concat();
-            let subs = [sub(b"EDID", &zstr("NordRace")), sub(b"MNAM", &[]), sub(b"FNAM", &[]), sub(b"NAM0", &[]), sub(b"MNAM", &[]), mask(2, man), sub(b"NAM0", &[]), sub(b"FNAM", &[]), mask(16, woman), mask(52, "w2.dds")];
-            plugin(FLAG_MASTER, &[], &[group(b"RACE", &[record(b"RACE", 0x13746, &subs, false)])])
+            let tone = [mask(16, woman), sub(b"TINP", &6u16.to_le_bytes()), sub(b"TIND", &id(0x10)), sub(b"TINC", &id(0x10)), sub(b"TINC", &id(0x11)), sub(b"TINC", &id(0x10))].concat();
+            let subs = [sub(b"EDID", &zstr("NordRace")), sub(b"MNAM", &[]), sub(b"FNAM", &[]), sub(b"NAM0", &[]), sub(b"MNAM", &[]), mask(2, man), sub(b"NAM0", &[]), sub(b"FNAM", &[]), sub(b"FTSF", &id(0x20)), tone, mask(52, "w2.dds")];
+            plugin(FLAG_MASTER, &[], &[group(b"TXST", &[record(b"TXST", 0x20, &[sub(b"EDID", &zstr("Freckles"))], false)]), group(b"RACE", &[record(b"RACE", 0x13746, &subs, false)])])
         };
         let first = write(&dir, "Skyrim.esm", &race("m.dds", "w.dds"));
         let second = write(&dir, "Mod.esp", &race("m.dds", "mod.dds"));
         let catalog = ArmourCatalog::new(vec![PluginFile::open(first).unwrap(), PluginFile::open(second).unwrap()]);
-        assert_eq!(catalog.tint_masks("nordrace", true), HashMap::from([(16, "mod.dds".to_string()), (52, "w2.dds".to_string())]));
-        assert_eq!(catalog.tint_masks("NordRace", false), HashMap::from([(2, "m.dds".to_string())]));
-        assert!(catalog.tint_masks("ElfRace", true).is_empty());
+        let women = catalog.face_choices("nordrace", true);
+        let of = |plugin: &str, id| FormKey { plugin: plugin.into(), id };
+        let mask = |index, path: &str, kind, colours| FaceMask { index, path: path.into(), kind, colours };
+        assert_eq!(women.masks, [mask(16, "mod.dds", Some(6), vec![of("mod.esp", 0x10), of("mod.esp", 0x11)]), mask(52, "w2.dds", None, vec![])]);
+        assert_eq!(women.complexions, [(of("mod.esp", 0x20), "Freckles".to_string())]);
+        assert_eq!(catalog.face_choices("NordRace", false), FaceChoices { masks: vec![mask(2, "m.dds", None, vec![])], complexions: vec![] });
+        assert_eq!(catalog.face_choices("ElfRace", true), FaceChoices::default());
+
+        let layer = |index, texture: Option<&str>| TintLayer { index, colour: [1, 2, 3], strength: 0.5, texture: texture.map(String::from) };
+        let (ready, unknown) = women.make_up(&[layer(16, None), layer(7, None), layer(52, Some("own.dds"))]);
+        assert_eq!(ready.iter().map(|m| (m.path.as_str(), m.skin)).collect::<Vec<_>>(), [("mod.dds", true), ("own.dds", false)]);
+        assert_eq!(unknown, [7]);
     }
 
     fn arma_rec(form: u32, edid: &str, race: u32, female: Option<&str>, male: Option<&str>) -> Vec<u8> {

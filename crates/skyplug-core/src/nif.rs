@@ -89,6 +89,8 @@ pub struct Nif {
     /// Every named node (bones among them) with its transform in the model's own space, in file
     /// order. A skeleton model's nodes make a [`Skeleton`].
     pub nodes: Vec<(String, Transform)>,
+    /// For each of `nodes`, which of them it hangs under, if any.
+    pub node_parents: Vec<Option<usize>>,
 }
 
 /// Alpha handling from `NiAlphaProperty`.
@@ -193,17 +195,38 @@ impl Skin {
 #[derive(Debug, Clone, Default)]
 pub struct Skeleton {
     bones: HashMap<String, Transform>,
+    /// The bone each hangs under.
+    parents: HashMap<String, String>,
 }
 
 impl Skeleton {
     /// The named nodes of a parsed skeleton model.
     pub fn from_nif(nif: &Nif) -> Self {
-        Skeleton { bones: nif.nodes.iter().map(|(n, t)| (n.to_ascii_lowercase(), *t)).collect() }
+        let name = |i: usize| nif.nodes[i].0.to_ascii_lowercase();
+        let parents = nif.node_parents.iter().enumerate().filter_map(|(i, p)| Some((name(i), name((*p)?)))).collect();
+        Skeleton { bones: nif.nodes.iter().map(|(n, t)| (n.to_ascii_lowercase(), *t)).collect(), parents }
     }
 
     /// A skeleton from named transforms, for tests and tools that build one by hand.
     pub fn from_bones(bones: impl IntoIterator<Item = (String, Transform)>) -> Self {
-        Skeleton { bones: bones.into_iter().map(|(n, t)| (n.to_ascii_lowercase(), t)).collect() }
+        Skeleton { bones: bones.into_iter().map(|(n, t)| (n.to_ascii_lowercase(), t)).collect(), parents: HashMap::new() }
+    }
+
+    /// The skeleton with some bones, and what hangs under them, made larger or smaller, as RaceMenu's body scales do it. A bone it hasn't
+    /// got is passed over.
+    pub fn scaled<'a>(&self, scales: impl IntoIterator<Item = (&'a str, f32)>) -> Self {
+        let mut out = self.clone();
+        for (bone, factor) in scales {
+            let bone = bone.to_ascii_lowercase();
+            let Some(middle) = out.bones.get(&bone).map(|b| b.t) else { continue };
+            // The parents come from a tree, but a broken file could have two bones of a name: give up after as many steps as there are bones.
+            let under = |name: &String| std::iter::successors(Some(name), |n| self.parents.get(*n)).take(self.bones.len()).any(|n| *n == bone);
+            for (_, t) in out.bones.iter_mut().filter(|(name, _)| under(name)) {
+                t.t = std::array::from_fn(|k| middle[k] + factor * (t.t[k] - middle[k]));
+                t.s *= factor;
+            }
+        }
+        out
     }
 
     /// A bone's transform by name (any case).
@@ -1435,6 +1458,7 @@ fn assemble(blocks: &[Option<Block>], nif: &mut Nif) {
     }
     // Every node's transform in the model's space (bones are found by these, wherever they hang).
     let mut worlds: HashMap<usize, Transform> = HashMap::new();
+    let mut parents: HashMap<usize, usize> = HashMap::new();
     {
         let mut todo: Vec<(usize, Transform)> = blocks
             .iter()
@@ -1449,7 +1473,10 @@ fn assemble(blocks: &[Option<Block>], nif: &mut Nif) {
             if let Some(Block::Node(n)) = blocks.get(i).and_then(Option::as_ref) {
                 let world = parent.then(&n.av.xf);
                 worlds.insert(i, world);
-                todo.extend(n.children.iter().filter(|&&c| c >= 0).map(|&c| (c as usize, world)));
+                for c in n.children.iter().filter(|&&c| c >= 0).map(|&c| c as usize) {
+                    todo.push((c, world));
+                    parents.entry(c).or_insert(i);
+                }
             }
         }
         let mut named: Vec<(usize, &str)> = worlds
@@ -1460,6 +1487,10 @@ fn assemble(blocks: &[Option<Block>], nif: &mut Nif) {
             })
             .collect();
         named.sort_by_key(|(i, _)| *i);
+        // The nearest node above that has a name.
+        let place: HashMap<usize, usize> = named.iter().enumerate().map(|(at, (i, _))| (*i, at)).collect();
+        let above = |i: usize| std::iter::successors(parents.get(&i), |p| parents.get(*p)).take(blocks.len()).find_map(|p| place.get(p).copied());
+        nif.node_parents = named.iter().map(|(i, _)| above(*i)).collect();
         nif.nodes = named.into_iter().map(|(i, name)| (name.to_string(), worlds[&i])).collect();
     }
     let mut stack: Vec<(usize, Transform)> = blocks
@@ -1802,6 +1833,16 @@ pub(crate) mod tests {
         o.extend_from_slice(&flags.to_le_bytes());
         o.push(threshold);
         o
+    }
+
+    #[test]
+    fn a_bone_made_larger_takes_what_hangs_under_it_along() {
+        let at = |z: f32| Transform { t: [0.0, 0.0, z], ..Transform::IDENT };
+        let nodes = [("Root", 0.0), ("Chest", 10.0), ("Arm", 14.0), ("Hand", 16.0), ("Leg", 5.0)].map(|(n, z)| (n.to_string(), at(z))).to_vec();
+        let sk = Skeleton::from_nif(&Nif { nodes, node_parents: vec![None, Some(0), Some(1), Some(2), Some(0)], ..Nif::default() });
+        let big = sk.scaled([("chest", 2.0), ("Hand", 0.5), ("Tail", 9.0)]);
+        let of = |n: &str| (big.bone(n).unwrap().t[2], big.bone(n).unwrap().s);
+        assert_eq!(["Root", "Chest", "Arm", "Hand", "Leg"].map(of), [(0.0, 1.0), (10.0, 2.0), (18.0, 2.0), (22.0, 1.0), (5.0, 1.0)]);
     }
 
     #[test]
@@ -2660,7 +2701,7 @@ pub(crate) mod tests {
         let same = Skeleton::from_nif(&parse(&skeleton_model([0.0; 3])).unwrap());
         assert_eq!(mesh.pose(&same).positions, mesh.positions);
         // A bone the skeleton lacks falls back to the model's own.
-        let only_a = Skeleton { bones: [("bonea".to_string(), Transform { t: [0.0, 10.0, 0.0], ..Transform::IDENT })].into() };
+        let only_a = Skeleton { bones: [("bonea".to_string(), Transform { t: [0.0, 10.0, 0.0], ..Transform::IDENT })].into(), ..Skeleton::default() };
         assert_eq!(mesh.pose(&only_a).positions, posed.positions);
         assert!(only_a.bone("BONEA").is_some() && only_a.bone("nothing").is_none());
         // Posing leaves everything but the vertices alone, and unskinned shapes pass through.

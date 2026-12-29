@@ -1,7 +1,7 @@
 //! What is painted on the player's skin: the game's own face paint, and RaceMenu's body paint.
 //!
 //! **Face paint** (makeup, warpaint, dirt) is a list of tint layers in the save, in the player's own change form: the number of a mask
-//! in the race's list ([`crate::armour::ArmourCatalog::tint_masks`]), a colour and a strength. The game mixes them into one texture
+//! in the race's list ([`crate::armour::ArmourCatalog::face_choices`]), a colour and a strength. The game mixes them into one texture
 //! that colours the face in place of the plain skin tone; [`face_tone`] does the same.
 //!
 //! **Body paint** is RaceMenu's "overlays": extra copies of the skin, each with a see-through texture, on the body, hands, feet and
@@ -55,6 +55,8 @@ pub struct TintMask {
     pub path: String,
     pub colour: [u8; 3],
     pub strength: f32,
+    /// It is the skin tone over the whole face, as many of the game's characters have it: it takes the tone, not its own colour.
+    pub skin: bool,
 }
 
 /// The part of the skin an overlay is on.
@@ -618,9 +620,10 @@ pub fn face_tone(resolver: &AssetResolver, skin: [u8; 3], masks: &[TintMask], ma
     let height = read.iter().map(|(t, _)| t.height).max()?;
     let mut tone = Texture { width, height, pixels: [skin[0], skin[1], skin[2], 255].repeat(width * height) };
     for (mask, m) in read {
+        let colour = if m.skin { skin } else { m.colour };
         tone.change(|at, [r, g, b, a]| {
             let k = mask.sample_at(at)[0] / 255.0 * m.strength;
-            let mix = |c: f32, i: usize| c + (f32::from(m.colour[i]) - c) * k;
+            let mix = |c: f32, i: usize| c + (f32::from(colour[i]) - c) * k;
             [mix(r, 0), mix(g, 1), mix(b, 2), a]
         });
     }
@@ -822,12 +825,14 @@ mod tests {
         std::fs::write(dir.join("textures/masks/all.dds"), crate::dds::tests::make_bgra(4, 4, [255, 255, 255, 255])).unwrap();
         std::fs::write(dir.join("textures/masks/none.dds"), crate::dds::tests::make_bgra(8, 8, [0, 0, 0, 255])).unwrap();
         let resolver = AssetResolver::new(&dir, []);
-        let mask = |path: &str, strength| TintMask { path: path.into(), colour: [200, 0, 100], strength };
+        let mask = |path: &str, strength| TintMask { path: path.into(), colour: [200, 0, 100], strength, skin: false };
         let mut textures = Vec::new();
         let masks = [mask("masks\\all.dds", 0.5), mask("masks\\none.dds", 1.0), mask("masks\\gone.dds", 1.0)];
         let tone = face_tone(&resolver, [100, 100, 100], &masks, 256, &mut textures).unwrap();
         assert_eq!((tone.width, &tone.pixels[..4]), (8, &[150, 50, 100, 255][..]));
         assert_eq!(textures.len(), 3, "each mask is reported, the missing one too");
+        let own = TintMask { skin: true, ..mask("masks\\all.dds", 1.0) };
+        assert_eq!(face_tone(&resolver, [9, 8, 7], &[own], 256, &mut textures).unwrap().pixels[..4], [9, 8, 7, 255], "the skin tone's own layer follows the tone");
         assert!(face_tone(&resolver, [1, 2, 3], &[mask("masks\\gone.dds", 1.0)], 256, &mut textures).is_none());
     }
 }

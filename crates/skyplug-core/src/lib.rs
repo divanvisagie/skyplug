@@ -12,6 +12,7 @@ pub mod face;
 pub mod hair;
 pub mod nif;
 pub mod npc;
+pub mod npcstats;
 pub mod outfit;
 pub mod paint;
 pub mod paintpacks;

@@ -53,6 +53,14 @@ struct Group {
     end: u64,
 }
 
+/// What a group says it holds: see [`PluginFile::records_in_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupHead {
+    pub label: [u8; 4],
+    /// 1: a world's children (`label` is the world). 4 and 5: a block and a sub-block of its cells (`label` is y, then x). 6: a cell's children.
+    pub kind: u32,
+}
+
 /// One record, with its body already decompressed.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -276,6 +284,47 @@ impl PluginFile {
                     },
                     |group| left.push((u32_at(group, 8), &group[HEADER_LEN..])),
                 );
+            }
+        }
+        Ok(problems)
+    }
+
+    /// The records of these `kinds` under the top-level groups labelled `label`, in the file's order, so a cell comes before what is in it.
+    /// Each has the groups it is inside, outermost first. `enter` says whether to go into a group at all: a world is mostly other places.
+    pub fn records_in_order(&self, label: &[u8; 4], kinds: &[&[u8; 4]], mut enter: impl FnMut(GroupHead) -> bool, mut each: impl FnMut(&[GroupHead], Record)) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        for buf in self.group_bytes(label)? {
+            // Where each group we are inside ends.
+            let (mut p, mut inside, mut ends): (usize, Vec<GroupHead>, Vec<usize>) = (0, Vec::new(), Vec::new());
+            while p + HEADER_LEN <= buf.len() {
+                while ends.last().is_some_and(|&e| p >= e) {
+                    ends.pop();
+                    inside.pop();
+                }
+                let limit = ends.last().copied().unwrap_or(buf.len());
+                let head = &buf[p..(p + HEADER_LEN).min(buf.len())];
+                let size = u32_at(head, 4) as usize;
+                if &head[..4] == b"GRUP" {
+                    let Some(end) = p.checked_add(size).filter(|&e| size >= HEADER_LEN && e <= limit) else { break };
+                    let group = GroupHead { label: head[8..12].try_into().unwrap(), kind: u32_at(head, 12) };
+                    if enter(group) {
+                        inside.push(group);
+                        ends.push(end);
+                        p += HEADER_LEN;
+                    } else {
+                        p = end;
+                    }
+                    continue;
+                }
+                let Some(end) = (p + HEADER_LEN).checked_add(size).filter(|&e| e <= limit) else { break };
+                if kinds.iter().any(|k| k[..] == head[..4]) {
+                    let raw = Raw { kind: head[..4].try_into().unwrap(), flags: u32_at(head, 8), form_id: u32_at(head, 12), body: &buf[p + HEADER_LEN..end] };
+                    match raw.into_record() {
+                        Ok(r) => each(&inside, r),
+                        Err(e) => problems.push(e),
+                    }
+                }
+                p = end;
             }
         }
         Ok(problems)

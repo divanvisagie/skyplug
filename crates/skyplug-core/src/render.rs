@@ -300,7 +300,11 @@ fn resolve_texture(resolver: &AssetResolver, path: &str) -> (String, Option<crat
     if lower.starts_with("textures/") {
         return (path.to_string(), None);
     }
-    let with_folder = format!("textures\\{path}");
+    // Some of the game's own plants still have the folder they were made in before it (`skyrimhd\build\pc\data\textures\...`).
+    let with_folder = match lower.find("/textures/") {
+        Some(at) => path[at + 1..].to_string(),
+        None => format!("textures\\{path}"),
+    };
     match resolver.resolve(&with_folder) {
         Some(found) => (with_folder, Some(found)),
         None => (path.to_string(), None),
@@ -994,7 +998,9 @@ mod tests {
         without.textures = vec!["pack\\hair.dds".into()];
         let mut nowhere = tri(0.0);
         nowhere.textures = vec!["pack\\gone.dds".into()];
-        let model = Model::load(&resolver, &Nif { meshes: vec![with, without, nowhere], ..Nif::default() }, 256);
+        let mut left_over = tri(0.0);
+        left_over.textures = vec!["skyrimhd\\build\\pc\\data\\textures\\pack\\hair.dds".into()];
+        let model = Model::load(&resolver, &Nif { meshes: vec![with, without, nowhere, left_over], ..Nif::default() }, 256);
         let result = |i: usize| &model.textures[i].result;
         assert!(matches!(result(0), TextureResult::Found { .. }));
         assert!(matches!(result(1), TextureResult::Found { .. }), "{:?}", result(1));
@@ -1002,6 +1008,7 @@ mod tests {
         assert!(matches!(model.meshes[1].diffuse, Diffuse::Texture(_)), "and drawn with it");
         assert_eq!(*result(2), TextureResult::Missing);
         assert_eq!(model.textures[2].path, "pack\\gone.dds", "a missing one is reported as written");
+        assert!(matches!(result(3), TextureResult::Found { .. }), "the folder it was made in is left out: {:?}", result(3));
     }
 
     #[test]

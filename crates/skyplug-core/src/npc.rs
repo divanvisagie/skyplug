@@ -90,7 +90,7 @@ struct Npc {
 }
 
 #[derive(Debug, Clone)]
-enum Text {
+pub(crate) enum Text {
     Inline(String),
     /// The number of a string in the plugin's table.
     Id(u32),
@@ -366,10 +366,10 @@ fn key_of(plugin: &PluginFile, form: u32) -> FormKey {
 
 /// The string tables of the plugins that keep their text there, read as they are needed.
 #[derive(Default)]
-struct Tables(HashMap<String, Option<HashMap<u32, String>>>);
+pub(crate) struct Tables(HashMap<String, Option<HashMap<u32, String>>>);
 
 impl Tables {
-    fn text(&mut self, text: Option<&Text>, plugin: &str, resolver: Option<&AssetResolver>) -> Option<String> {
+    pub(crate) fn text(&mut self, text: Option<&Text>, plugin: &str, resolver: Option<&AssetResolver>) -> Option<String> {
         let text = match text? {
             Text::Inline(t) => t.clone(),
             Text::Id(id) => {

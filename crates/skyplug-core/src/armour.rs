@@ -49,7 +49,7 @@ const SKYRIM_ESM: &str = "skyrim.esm";
 /// A swap of textures on one shape of a model: the armature's `MO3S` / `MO2S` lists them, and
 /// an armour whose armature has some looks different from the armour that shares its model
 /// (the Tartan and Dark variants of a mod's outfit are the same mesh with another set).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AltTexture {
     /// The shape's name in the model; every shape with this name takes the swap.
     pub shape: String,
@@ -60,9 +60,9 @@ pub struct AltTexture {
 
 /// A raw alternate-texture entry before its texture-set record is looked up.
 #[derive(Debug, Clone)]
-struct AltRef {
-    shape: String,
-    set: FormKey,
+pub(crate) struct AltRef {
+    pub(crate) shape: String,
+    pub(crate) set: FormKey,
 }
 
 #[derive(Debug, Clone)]
@@ -1070,7 +1070,7 @@ fn patched_addon(src: &ArmaRecord, index_of: &dyn Fn(&str) -> Option<usize>, swa
 
 /// An alternate-textures subrecord: a count, then for each a length-prefixed shape name, the
 /// texture set's FormID and the shape's 3D index (not used: shapes are matched by name).
-fn read_alt_refs(plugin: &PluginFile, data: &[u8]) -> Vec<AltRef> {
+pub(crate) fn read_alt_refs(plugin: &PluginFile, data: &[u8]) -> Vec<AltRef> {
     let u32_at = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let mut out = Vec::new();
     let Some(count) = u32_at(0) else { return out };
@@ -1091,7 +1091,7 @@ fn read_alt_refs(plugin: &PluginFile, data: &[u8]) -> Vec<AltRef> {
 pub const TXST_TO_NIF_SLOT: [usize; 8] = [0, 1, 5, 2, 3, 4, 6, 7];
 
 /// A texture set's paths by NIF slot, as game paths (`textures/...`); "" where it has none.
-fn read_texture_set(r: &Record) -> Vec<String> {
+pub(crate) fn read_texture_set(r: &Record) -> Vec<String> {
     let mut out = vec![String::new(); 8];
     for s in r.subrecords() {
         if let [b'T', b'X', b'0', d @ b'0'..=b'7'] = s.kind {
